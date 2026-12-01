@@ -12,6 +12,18 @@ jest.mock(
   }),
   { virtual: true },
 );
+jest.mock(
+  '@geoarrow/deck.gl-geoarrow',
+  () => ({
+    GeoArrowScatterplotLayer: class {
+      props: unknown;
+      constructor(props: unknown) {
+        this.props = props;
+      }
+    },
+  }),
+  { virtual: true },
+);
 jest.mock('geotiff', () => ({ Pool: class {}, fromUrl: jest.fn() }));
 jest.mock('ol/style/flat', () => ({}));
 jest.mock('@/src/tools', () => ({
@@ -26,6 +38,7 @@ import type { IJGISSource } from '@jupytergis/schema';
 import {
   compileGetter,
   computePolygonRecordsExtent,
+  createGeoArrowLayers,
   createPolygonLayer,
   type IDeckLayerBuildContext,
 } from '../adapters/deckgl/createDeckLayers';
@@ -80,6 +93,7 @@ function deckContext(
   return {
     jsonRecords: new Map([['src', records]]),
     geoJsonData: new Map(),
+    arrowTiles: new Map(),
     getSource: () =>
       ({
         type: 'PolygonSource',
@@ -170,3 +184,29 @@ describe('source record fields', () => {
     expect(props.getPolygon(record)).toEqual(record.ring);
   });
 });
+
+describe('createGeoArrowLayers', () => {
+  it('returns no layers when the source has no resident tiles', () => {
+    const layer = {
+      name: 'Points',
+      type: 'GeoArrowLayer',
+      visible: true,
+      parameters: { source: 'arrow' },
+    };
+    const ctx: IDeckLayerBuildContext = {
+      jsonRecords: new Map(),
+      geoJsonData: new Map(),
+      arrowTiles: new Map([['arrow', new Map()]]),
+      getSource: () =>
+        ({
+          type: 'GeoArrowSource',
+          parameters: { path: 'tiles/points', geometryField: 'geometry' },
+        }) as unknown as IJGISSource,
+      getter: (expression) => compileGetter(expression),
+      log: () => undefined,
+    };
+
+    expect(createGeoArrowLayers('layer', layer as never, ctx)).toEqual([]);
+  });
+});
+
