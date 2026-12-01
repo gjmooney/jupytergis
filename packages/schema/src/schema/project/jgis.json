@@ -52,7 +52,8 @@
         "OpenEOTileLayer",
         "TerrainLayer",
         "PolygonLayer",
-        "GeoJsonLayer"
+        "GeoJsonLayer",
+        "GeoArrowLayer"
       ]
     },
     "sourceType": {
@@ -73,7 +74,8 @@
         "FeatureStoreSource",
         "MarkerSource",
         "OpenEOTileSource",
-        "PolygonSource"
+        "PolygonSource",
+        "GeoArrowSource"
       ]
     },
     "jGISLayer": {

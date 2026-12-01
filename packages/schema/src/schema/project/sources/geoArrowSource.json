@@ -1,0 +1,18 @@
+{
+  "type": "object",
+  "description": "GeoArrowSource",
+  "title": "IGeoArrowSource",
+  "required": ["path"],
+  "additionalProperties": false,
+  "properties": {
+    "path": {
+      "type": "string",
+      "description": "Local Contents path to a GeoArrow XYZ tiles directory containing manifest.json."
+    },
+    "geometryField": {
+      "type": "string",
+      "description": "Geometry column name. Defaults to geometry.",
+      "default": "geometry"
+    }
+  }
+}

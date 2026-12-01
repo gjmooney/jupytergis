@@ -27,6 +27,7 @@ const LAYER_SCHEMAS = {
   TerrainLayer: 'layers/terrainLayer.json',
   PolygonLayer: 'layers/polygonLayer.json',
   GeoJsonLayer: 'layers/geoJsonLayer.json',
+  GeoArrowLayer: 'layers/geoArrowLayer.json',
 };
 
 const SOURCE_SCHEMAS = {
@@ -42,6 +43,7 @@ const SOURCE_SCHEMAS = {
   FeatureStoreSource: 'sources/featureStoreSource.json',
   MarkerSource: 'sources/markerSource.json',
   PolygonSource: 'sources/polygonSource.json',
+  GeoArrowSource: 'sources/geoArrowSource.json',
 };
 
 function findJgisFiles(dir, files = []) {

@@ -18,6 +18,8 @@ export namespace LayerCreationCommandIDs {
   export const newPolygonWithParams = 'jupytergis:newPolygonWithParams';
   export const newGeoJsonLayerWithParams =
     'jupytergis:newGeoJsonLayerWithParams';
+  export const newGeoArrowLayerWithParams =
+    'jupytergis:newGeoArrowLayerWithParams';
 }
 
 type LayerCreationSpec = {
@@ -385,6 +387,32 @@ export function addLayerCreationCommands(options: {
         stroked: p.stroked ?? true,
         extruded: p.extruded ?? false,
         wireframe: p.wireframe ?? false,
+      }),
+    },
+    {
+      id: LayerCreationCommandIDs.newGeoArrowLayerWithParams,
+      label: 'New GeoArrow Layer From Parameters',
+      caption:
+        'Add a new deck.gl GeoArrow point layer (tiles directory path) and add it to the given JupyterGIS file',
+      sourceType: 'GeoArrowSource',
+      layerType: 'GeoArrowLayer',
+      sourceSchema: {
+        type: 'object',
+        required: ['path'],
+        properties: {
+          path: { type: 'string' },
+          geometryField: { type: 'string', default: 'geometry' },
+        },
+      },
+      layerParamsSchema: {
+        opacity: { type: 'number', default: 1 },
+        radius: { type: 'number', default: 5 },
+      },
+      buildParameters: (p, id) => ({
+        source: id,
+        opacity: p.opacity ?? 1,
+        radius: p.radius ?? 5,
+        fillColor: [0, 122, 255, 255],
       }),
     },
   ];

@@ -42,6 +42,7 @@ const MAPLIBRE_FEATURES: IMapAdapterFeatures = {
     OpenEOTileSource: true,
     FeatureStoreSource: false,
     PolygonSource: true,
+    GeoArrowSource: true,
   },
   layers: {
     RasterLayer: true,
@@ -57,6 +58,7 @@ const MAPLIBRE_FEATURES: IMapAdapterFeatures = {
     StacLayer: false,
     PolygonLayer: true,
     GeoJsonLayer: true,
+    GeoArrowLayer: true,
   },
   drawTool: false,
   storyMaps: true,
@@ -88,6 +90,7 @@ const OPENLAYERS_FEATURES: IMapAdapterFeatures = {
     OpenEOTileSource: true,
     FeatureStoreSource: true,
     PolygonSource: false,
+    GeoArrowSource: false,
   },
   layers: {
     RasterLayer: true,
@@ -103,6 +106,7 @@ const OPENLAYERS_FEATURES: IMapAdapterFeatures = {
     StacLayer: true,
     PolygonLayer: false,
     GeoJsonLayer: false,
+    GeoArrowLayer: false,
   },
   drawTool: true,
   geolocation: true,
@@ -197,6 +201,11 @@ const LAYER_ENTRIES: ILayerEntry[] = [
     label: 'GeoJSON (Deck.gl)',
     layer: 'GeoJsonLayer',
     source: 'GeoJSONSource',
+  },
+  {
+    label: 'GeoArrow (Deck.gl)',
+    layer: 'GeoArrowLayer',
+    source: 'GeoArrowSource',
   },
 ];
 

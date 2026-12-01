@@ -1635,6 +1635,11 @@ export class OpenLayersAdapter implements IMapAdapter {
         return;
       }
 
+      case 'GeoArrowLayer': {
+        // GeoArrow / deck.gl is only supported by the MapLibre adapter.
+        return;
+      }
+
       default: {
         // Removed or unknown layer types are skipped.
         return;

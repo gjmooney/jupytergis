@@ -210,6 +210,7 @@ const QGIS_UNSUPPORTED_COMMANDS = new Set<string>([
   // DeckGL layers
   CommandIDs.openNewPolygonDialog,
   CommandIDs.openNewGeoJsonLayerDialog,
+  CommandIDs.openNewGeoArrowLayerDialog,
   // Story maps
   CommandIDs.addStorySegment,
   CommandIDs.openStoryEditor,
@@ -254,6 +255,10 @@ const ADAPTER_REQUIREMENTS: Record<string, IAdapterRequirement> = {
   [CommandIDs.openNewGeoJsonLayerDialog]: {
     source: 'GeoJSONSource',
     layer: 'GeoJsonLayer',
+  },
+  [CommandIDs.openNewGeoArrowLayerDialog]: {
+    source: 'GeoArrowSource',
+    layer: 'GeoArrowLayer',
   },
   [CommandIDs.openNewShapefileDialog]: {
     source: 'ShapefileSource',
@@ -344,6 +349,10 @@ const ADAPTER_REQUIREMENTS: Record<string, IAdapterRequirement> = {
   [LayerCreationCommandIDs.newGeoJsonLayerWithParams]: {
     source: 'GeoJSONSource',
     layer: 'GeoJsonLayer',
+  },
+  [LayerCreationCommandIDs.newGeoArrowLayerWithParams]: {
+    source: 'GeoArrowSource',
+    layer: 'GeoArrowLayer',
   },
 
   // Interaction features
@@ -1125,6 +1134,34 @@ export function addCommands(
       layerType: 'GeoJsonLayer',
     }),
     ...icons.get(CommandIDs.openNewGeoJsonLayerDialog),
+  });
+
+  commands.addCommand(CommandIDs.openNewGeoArrowLayerDialog, {
+    label: trans.__('GeoArrow (Deck.gl)'),
+    caption:
+      'Open a dialog to create a new deck.gl GeoArrow point layer from an XYZ tiles directory.',
+    describedBy: {
+      args: {
+        type: 'object',
+        properties: {},
+      },
+    },
+    isEnabled: () => {
+      return tracker.currentWidget
+        ? tracker.currentWidget.model.sharedModel.editable
+        : false;
+    },
+    execute: Private.createEntry({
+      tracker,
+      formSchemaRegistry,
+      title: 'Create GeoArrow Layer',
+      createLayer: true,
+      createSource: true,
+      layerData: { name: 'Custom GeoArrow Layer' },
+      sourceType: 'GeoArrowSource',
+      layerType: 'GeoArrowLayer',
+    }),
+    ...icons.get(CommandIDs.openNewGeoArrowLayerDialog),
   });
 
   commands.addCommand(CommandIDs.openNewWmsDialog, {

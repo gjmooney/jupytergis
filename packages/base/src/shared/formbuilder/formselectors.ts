@@ -82,6 +82,10 @@ export function getSourceTypeForm(
     case 'FeatureStoreSource':
       SourceForm = SourcePropertiesForm;
       break;
+    case 'GeoArrowSource':
+      // Plain string path to a tiles directory (validate via manifest at load).
+      SourceForm = SourcePropertiesForm;
+      break;
 
     // ADD MORE FORM TYPES HERE
   }

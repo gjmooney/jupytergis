@@ -1,0 +1,39 @@
+{
+  "type": "object",
+  "description": "GeoArrowLayer",
+  "title": "IGeoArrowLayer",
+  "required": ["source"],
+  "additionalProperties": false,
+  "properties": {
+    "source": {
+      "type": "string",
+      "description": "The id of the GeoArrowSource"
+    },
+    "opacity": {
+      "type": "number",
+      "description": "The opacity of the layer",
+      "default": 1,
+      "multipleOf": 0.1,
+      "minimum": 0,
+      "maximum": 1
+    },
+    "radius": {
+      "type": "number",
+      "description": "Constant point radius in pixels.",
+      "default": 5,
+      "minimum": 0
+    },
+    "fillColor": {
+      "type": "array",
+      "description": "Constant fill color as [r, g, b] or [r, g, b, a] (0-255).",
+      "items": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 255
+      },
+      "minItems": 3,
+      "maxItems": 4,
+      "default": [0, 122, 255, 255]
+    }
+  }
+}

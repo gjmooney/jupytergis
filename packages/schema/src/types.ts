@@ -20,6 +20,7 @@ export { IWmsTileSource } from './_interface/project/sources/wmsTileSource';
 export { IGeoZarrSource } from './_interface/project/sources/geoZarrSource';
 export { IOpenEOTileSource } from './_interface/project/sources/openeoTileSource';
 export { IPolygonSource } from './_interface/project/sources/polygonSource';
+export { IGeoArrowSource } from './_interface/project/sources/geoArrowSource';
 
 // Layers
 export { IHillshadeLayer } from './_interface/project/layers/hillshadeLayer';
@@ -35,6 +36,7 @@ export { IOpenEOTileLayer } from './_interface/project/layers/openeoTileLayer';
 export { ITerrainLayer } from './_interface/project/layers/terrainLayer';
 export { IPolygonLayer } from './_interface/project/layers/polygonLayer';
 export { IGeoJsonLayer } from './_interface/project/layers/geoJsonLayer';
+export { IGeoArrowLayer } from './_interface/project/layers/geoArrowLayer';
 
 // Processing
 export * from './processing/_generated/exportProcessingSchema';
