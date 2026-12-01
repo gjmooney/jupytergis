@@ -3,13 +3,17 @@ import {
   PolygonLayer,
   type GeoJsonLayerProps,
 } from '@deck.gl/layers';
+import { GeoArrowScatterplotLayer } from '@geoarrow/deck.gl-geoarrow';
 import type {
+  IGeoArrowLayer,
+  IGeoArrowSource,
   IGeoJsonLayer,
   IJGISLayer,
   IJGISSource,
   IPolygonLayer,
   IPolygonSource,
 } from '@jupytergis/schema';
+import type { DataType, RecordBatch } from 'apache-arrow';
 
 import { errorMessage } from '@/src/tools';
 
@@ -19,12 +23,19 @@ import {
 } from './grammarToDeckAccessors';
 
 export const DEFAULT_POLYGON_FIELD = 'polygon';
+export const DEFAULT_GEOARROW_GEOMETRY_FIELD = 'geometry';
 
 export const JSON_RECORD_SOURCES = new Set(['PolygonSource']);
 
 export const DECK_OVERLAY_LAYER_TYPES = new Set([
   'PolygonLayer',
   'GeoJsonLayer',
+  'GeoArrowLayer',
+]);
+
+const GEOARROW_POINT_EXTENSIONS = new Set([
+  'geoarrow.point',
+  'geoarrow.multipoint',
 ]);
 
 type LngLat = [longitude: number, latitude: number];
@@ -39,6 +50,8 @@ export type LogFn = (
 export interface IDeckLayerBuildContext {
   jsonRecords: Map<string, unknown[]>;
   geoJsonData: Map<string, unknown>;
+  /** Resident GeoArrow tile batches keyed by source id → tile id. */
+  arrowTiles: Map<string, Map<string, RecordBatch>>;
   getSource: (id: string) => IJGISSource | undefined;
   getter: (expression: string) => RecordGetter;
   log: LogFn;
@@ -320,9 +333,109 @@ export function createGeoJsonLayer(
   });
 }
 
+function geoArrowExtensionName(field: {
+  metadata?: Map<string, string>;
+}): string | undefined {
+  // Extension name lives on the Field, not the DataType.
+  return field.metadata?.get('ARROW:extension:name');
+}
+
+function isInterleavedFixedSizeList2(type: DataType): boolean {
+  const t = type as {
+    typeId?: number;
+    listSize?: number;
+    valueType?: { typeId?: number };
+  };
+  // FixedSizeList typeId is 16 in apache-arrow; listSize === 2.
+  return t.listSize === 2;
+}
+
+/**
+ * Points via GeoArrowScatterplotLayer — one layer per resident tile batch.
+ */
+export function createGeoArrowLayers(
+  id: string,
+  layer: IJGISLayer,
+  ctx: IDeckLayerBuildContext,
+): unknown[] {
+  const parameters = layer.parameters as IGeoArrowLayer | undefined;
+  const sourceId = parameters?.source;
+  if (!sourceId) {
+    return [];
+  }
+
+  const batches = ctx.arrowTiles.get(sourceId);
+  if (!batches || batches.size === 0) {
+    return [];
+  }
+
+  const sourceParams = sourceParameters<IGeoArrowSource>(ctx, sourceId);
+  const geomField =
+    sourceParams?.geometryField?.trim() || DEFAULT_GEOARROW_GEOMETRY_FIELD;
+  const opacity = parameters?.opacity ?? 1;
+  const radius = parameters?.radius ?? 5;
+  const fillColor = (parameters?.fillColor ?? [0, 122, 255, 255]) as [
+    number,
+    number,
+    number,
+    number,
+  ];
+
+  const created: unknown[] = [];
+
+  for (const [tileId, batch] of batches) {
+    const field = batch.schema.fields.find((f) => f.name === geomField);
+    if (!field) {
+      ctx.log(
+        'error',
+        `geoarrow layer "${layer.name ?? id}" is missing geometry column "${geomField}".`,
+      );
+      return [];
+    }
+
+    const extension = geoArrowExtensionName(field);
+    if (!extension || !GEOARROW_POINT_EXTENSIONS.has(extension)) {
+      ctx.log(
+        'error',
+        `geoarrow layer "${layer.name ?? id}" only supports point/multipoint geometry (got "${extension ?? 'none'}" on "${geomField}").`,
+      );
+      return [];
+    }
+
+    if (!isInterleavedFixedSizeList2(field.type)) {
+      ctx.log(
+        'error',
+        `geoarrow layer "${layer.name ?? id}" requires interleaved FixedSizeList[2] geometry (struct {x,y} is not supported).`,
+      );
+      return [];
+    }
+
+    const vector = batch.getChild(geomField);
+    if (!vector) {
+      continue;
+    }
+
+    created.push(
+      new GeoArrowScatterplotLayer({
+        id: `${id}-geoarrow-scatterplot-${tileId.replace(/\//g, '_')}`,
+        data: batch,
+        getPosition: vector.data[0],
+        getRadius: radius,
+        getFillColor: fillColor,
+        radiusUnits: 'pixels',
+        opacity,
+        visible: layer.visible,
+        pickable: false,
+      }),
+    );
+  }
+
+  return created;
+}
+
 /**
  * Build deck.gl overlay layers for the given document layer ids.
- * Only Polygon / GeoJson are produced; other types are skipped.
+ * Only Polygon / GeoJson / GeoArrow are produced; other types are skipped.
  */
 export function buildDeckOverlayLayers(
   layerIds: string[],
@@ -350,6 +463,10 @@ export function buildDeckOverlayLayers(
         if (created) {
           layers.push(created);
         }
+        break;
+      }
+      case 'GeoArrowLayer': {
+        layers.push(...createGeoArrowLayers(id, layer, ctx));
         break;
       }
     }

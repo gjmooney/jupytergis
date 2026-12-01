@@ -371,6 +371,7 @@ export class MapLibreAdapter implements IMapAdapter {
       });
 
       this._updateScale();
+      void this._syncGeoArrowViewport();
     });
 
     this._map.on('mousemove', (event) => {
@@ -1533,6 +1534,10 @@ export class MapLibreAdapter implements IMapAdapter {
         this._cachePolygonSourceBounds(sourceId);
       }
 
+      if (source.type === 'GeoArrowSource') {
+        await this._syncGeoArrowViewport();
+      }
+
       this._layerSubIds.set(id, []);
       this._layerVisibility.set(id, layer.visible ?? true);
       this._syncDeckOverlay();
@@ -1955,6 +1960,18 @@ export class MapLibreAdapter implements IMapAdapter {
 
   private _syncDeckOverlay(): void {
     this._deckOverlay?.syncLayers(this._layerOrder);
+  }
+
+  private async _syncGeoArrowViewport(): Promise<void> {
+    if (!this._map || !this._deckOverlay) {
+      return;
+    }
+
+    const bounds = this._map.getBounds();
+    await this._deckOverlay.setViewport(
+      [bounds.getWest(), bounds.getSouth(), bounds.getEast(), bounds.getNorth()],
+      this._map.getZoom(),
+    );
   }
 
   private _mountControl(control: IControl): void {

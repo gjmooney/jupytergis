@@ -1,11 +1,13 @@
 import { MapLibreOverlay } from '@deck.gl/maplibre';
 import type {
+  IGeoArrowSource,
   IJGISSource,
   IJupyterGISModel,
   IPolygonSource,
   IGeoJSONSource,
 } from '@jupytergis/schema';
 import { PathExt } from '@jupyterlab/coreutils';
+import { tableFromIPC, type RecordBatch, type Table } from 'apache-arrow';
 import type { Map as MlMap } from 'maplibre-gl';
 
 import { errorMessage, fetchWithProxies } from '@/src/tools';
@@ -18,9 +20,27 @@ import {
   type LogFn,
   type RecordGetter,
 } from './createDeckLayers';
+import {
+  GEOARROW_MAX_RESIDENT_POINTS,
+  parseGeoArrowManifest,
+  selectGeoArrowTiles,
+  type BBox,
+  type IGeoArrowTileEntry,
+  type IGeoArrowTileManifest,
+} from './geoArrowTiles';
+
+interface IGeoArrowSourceState {
+  rootPath: string;
+  manifest: IGeoArrowTileManifest;
+  /** Decoded resident tiles (tile id → batch). */
+  tiles: Map<string, RecordBatch>;
+  /** Touch order for LRU eviction. */
+  lru: string[];
+  residentPoints: number;
+}
 
 /**
- * Hosts a MapLibreOverlay and builds Polygon/GeoJson deck layers for
+ * Hosts a MapLibreOverlay and builds Polygon/GeoJson/GeoArrow deck layers for
  * the MapLibre adapter.
  */
 export class DeckOverlayHost {
@@ -101,6 +121,26 @@ export class DeckOverlayHost {
       return true;
     }
 
+    if (source.type === 'GeoArrowSource') {
+      if (this._arrowSources.has(id)) {
+        return true;
+      }
+
+      const state = await this._loadArrowSource(
+        id,
+        source,
+        source.parameters as IGeoArrowSource | undefined,
+      );
+      if (!state) {
+        return false;
+      }
+
+      this._arrowSources.set(id, state);
+      this._arrowTiles.set(id, state.tiles);
+
+      return true;
+    }
+
     return false;
   }
 
@@ -117,6 +157,31 @@ export class DeckOverlayHost {
   removeSource(id: string): void {
     this._jsonRecords.delete(id);
     this._geoJsonData.delete(id);
+    this._arrowSources.delete(id);
+    this._arrowTiles.delete(id);
+  }
+
+  /**
+   * Refresh resident GeoArrow tiles for the current map viewport.
+   * Call from MapLibre `moveend` (and after ensureSource).
+   */
+  async setViewport(bounds: BBox, zoom: number): Promise<void> {
+    this._viewBounds = bounds;
+    this._viewZoom = zoom;
+    const generation = ++this._viewportGeneration;
+    this._fetchAbort?.abort();
+    this._fetchAbort = new AbortController();
+    const signal = this._fetchAbort.signal;
+
+    const tasks: Promise<void>[] = [];
+    for (const [id, state] of this._arrowSources) {
+      tasks.push(this._refreshArrowViewport(id, state, generation, signal));
+    }
+    await Promise.all(tasks);
+
+    if (generation === this._viewportGeneration) {
+      this.syncLayers(this._layerIds);
+    }
   }
 
   syncLayers(layerIds: string[]): void {
@@ -132,6 +197,7 @@ export class DeckOverlayHost {
     const ctx = {
       jsonRecords: this._jsonRecords,
       geoJsonData: this._geoJsonData,
+      arrowTiles: this._arrowTiles,
       getSource: (id: string) => this._model.getSource(id),
       getter: this._getter,
       log: this._log,
@@ -242,12 +308,197 @@ export class DeckOverlayHost {
     return data;
   }
 
+  private async _loadArrowSource(
+    id: string,
+    source: IJGISSource,
+    parameters: IGeoArrowSource | undefined,
+  ): Promise<IGeoArrowSourceState | undefined> {
+    const path = parameters?.path?.trim();
+    if (!path) {
+      this._log(
+        'error',
+        `MapLibreDeck: geoarrow source "${source.name ?? id}" has no path.`,
+      );
+      return undefined;
+    }
+
+    if (path.startsWith('http://') || path.startsWith('https://')) {
+      this._log(
+        'error',
+        `MapLibreDeck: geoarrow source "${source.name ?? id}" must be a local Contents tiles directory (got URL).`,
+      );
+      return undefined;
+    }
+
+    try {
+      const rootPath = this._resolvePath(path);
+      const manifestRaw = await this._readLocalJson(
+        PathExt.join(path, 'manifest.json'),
+      );
+      const manifest = parseGeoArrowManifest(manifestRaw);
+      return {
+        rootPath,
+        manifest,
+        tiles: new Map(),
+        lru: [],
+        residentPoints: 0,
+      };
+    } catch (error) {
+      this._log(
+        'error',
+        `MapLibreDeck: geoarrow source "${source.name ?? id}" could not load manifest: ${errorMessage(error)}`,
+      );
+      return undefined;
+    }
+  }
+
+  private async _refreshArrowViewport(
+    id: string,
+    state: IGeoArrowSourceState,
+    generation: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!this._viewBounds) {
+      return;
+    }
+
+    const wanted = selectGeoArrowTiles(
+      state.manifest,
+      this._viewBounds,
+      this._viewZoom,
+    );
+    const wantedIds = new Set(wanted.map((t) => tileKey(t)));
+
+    for (const tileId of [...state.tiles.keys()]) {
+      if (!wantedIds.has(tileId)) {
+        this._evictTile(state, tileId);
+      }
+    }
+
+    const missing = wanted.filter((t) => !state.tiles.has(tileKey(t)));
+    await Promise.all(
+      missing.map((tile) => this._fetchTile(state, tile, signal)),
+    );
+
+    if (generation !== this._viewportGeneration || signal.aborted) {
+      return;
+    }
+
+    this._arrowTiles.set(id, state.tiles);
+  }
+
+  private async _fetchTile(
+    state: IGeoArrowSourceState,
+    tile: IGeoArrowTileEntry,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const id = tileKey(tile);
+    if (state.tiles.has(id)) {
+      this._touch(state, id);
+      return;
+    }
+
+    try {
+      const absolute = PathExt.join(state.rootPath, tile.path);
+      const buffer = await this._readLocalBinary(absolute, signal);
+      if (signal.aborted) {
+        return;
+      }
+
+      const batch = tableToBatch(tableFromIPC(new Uint8Array(buffer)));
+      this._ensureBudget(state, tile.count);
+      state.tiles.set(id, batch);
+      state.residentPoints += tile.count;
+      this._touch(state, id);
+    } catch (error) {
+      if (signal.aborted) {
+        return;
+      }
+      this._log(
+        'warning',
+        `MapLibreDeck: failed to load geoarrow tile ${id}: ${errorMessage(error)}`,
+      );
+    }
+  }
+
+  private _ensureBudget(state: IGeoArrowSourceState, incoming: number): void {
+    while (
+      state.lru.length > 0 &&
+      state.residentPoints + incoming > GEOARROW_MAX_RESIDENT_POINTS
+    ) {
+      const oldest = state.lru[0];
+      this._evictTile(state, oldest);
+    }
+  }
+
+  private _evictTile(state: IGeoArrowSourceState, tileId: string): void {
+    const batch = state.tiles.get(tileId);
+    if (!batch) {
+      state.lru = state.lru.filter((id) => id !== tileId);
+      return;
+    }
+
+    state.tiles.delete(tileId);
+    state.residentPoints = Math.max(0, state.residentPoints - batch.numRows);
+    state.lru = state.lru.filter((id) => id !== tileId);
+  }
+
+  private _touch(state: IGeoArrowSourceState, tileId: string): void {
+    state.lru = state.lru.filter((id) => id !== tileId);
+    state.lru.push(tileId);
+  }
+
+  private _resolvePath(path: string): string {
+    if (!this._model.contentsManager || !this._model.filePath) {
+      throw new Error('ContentsManager or filePath is not initialized.');
+    }
+
+    return PathExt.resolve(PathExt.dirname(this._model.filePath), path);
+  }
+
+  private async _readLocalBinary(
+    absolutePath: string,
+    signal: AbortSignal,
+  ): Promise<ArrayBuffer> {
+    if (!this._model.contentsManager) {
+      throw new Error('ContentsManager is not initialized.');
+    }
+
+    const url = await this._model.contentsManager.getDownloadUrl(absolutePath);
+    const response = await fetch(url, { signal });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} fetching ${absolutePath}`);
+    }
+
+    return response.arrayBuffer();
+  }
+
   private readonly _model: IJupyterGISModel;
   private readonly _log: LogFn;
   private _overlay?: MapLibreOverlay;
   private _layerIds: string[] = [];
   private _jsonRecords = new Map<string, unknown[]>();
   private _geoJsonData = new Map<string, unknown>();
+  private _arrowSources = new Map<string, IGeoArrowSourceState>();
+  private _arrowTiles = new Map<string, Map<string, RecordBatch>>();
   private _getters = new Map<string, RecordGetter>();
   private _getter: (expression: string) => RecordGetter;
+  private _viewBounds?: BBox;
+  private _viewZoom = 0;
+  private _viewportGeneration = 0;
+  private _fetchAbort?: AbortController;
+}
+
+function tileKey(tile: IGeoArrowTileEntry): string {
+  return `${tile.z}/${tile.x}/${tile.y}`;
+}
+
+function tableToBatch(table: Table): RecordBatch {
+  // Tiler writes one batch per feather; use the first if multiple somehow appear.
+  const batch = table.batches[0];
+  if (!batch) {
+    throw new Error('Arrow table has no record batches');
+  }
+
+  return batch;
 }
