@@ -7,7 +7,7 @@
   "properties": {
     "path": {
       "type": "string",
-      "description": "Local Contents path to a GeoArrow XYZ tiles directory containing manifest.json."
+      "description": "Local Contents path to a quadtiled GeoArrow IPC file (.arrow) produced by scripts/geoarrow_quadtile.py."
     },
     "geometryField": {
       "type": "string",

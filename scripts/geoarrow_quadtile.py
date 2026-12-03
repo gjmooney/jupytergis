@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Offline GeoArrow XYZ feather tiler for JupyterGIS.
+"""Offline GeoArrow XYZ quadtile packer for JupyterGIS.
 
-Builds a Web Mercator XYZ quadtree of Arrow IPC (feather) tiles:
-  - leaves: full schema + __id
-  - parents: geometry + __id subsample only
-  - omit empty children; roots = minimal XYZ cover of data extent
+Packs a point dataset into ONE Arrow IPC file laid out as a Web Mercator XYZ
+quadtree:
+  - every tile is one record batch, and all batches share one schema
+  - leaves hold every point in their cell
+  - parents hold a random row subsample of their subtree (at most --max-points)
+  - empty children are omitted; the root is the smallest XYZ tile covering the data
+  - the spatial manifest is JSON stored in the schema metadata under
+    "jupytergis:quadtiles"; byte offsets come from the Arrow file footer
+
+The viewer reads the footer, then fetches one byte range per visible tile.
 
 Requires: pyarrow, numpy
 
 Example:
-  python scripts/geoarrow_quadtile.py --input points.arrows --out tiles/points --max-points 65536
+  python scripts/geoarrow_quadtile.py --input points.arrow --out points.tiles.arrow
 """
 
 from __future__ import annotations
@@ -17,8 +23,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import random
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -28,20 +34,12 @@ import pyarrow.ipc as ipc
 
 MERCATOR_MAX_LAT = 85.05112878
 GEOARROW_POINT = b"geoarrow.point"
-ID_FIELD = "__id"
-
-
-def clamp_lat(lat: float) -> float:
-    return max(-MERCATOR_MAX_LAT, min(MERCATOR_MAX_LAT, lat))
-
-
-def lonlat_to_tile(lon: float, lat: float, z: int) -> tuple[int, int]:
-    lat = clamp_lat(lat)
-    n = 1 << z
-    x = int((lon + 180.0) / 360.0 * n)
-    sin_y = math.sin(math.radians(lat))
-    y = int((0.5 - math.log((1 + sin_y) / (1 - sin_y)) / (4 * math.pi)) * n)
-    return max(0, min(n - 1, x)), max(0, min(n - 1, y))
+POINT_TYPE = pa.list_(pa.field("xy", pa.float64()), 2)
+MANIFEST_KEY = b"jupytergis:quadtiles"
+# Points are quantized to tile coordinates at this zoom; it is also the deepest
+# zoom a tile can have.
+MAX_ZOOM = 24
+QUANTIZE_CHUNK = 4_000_000
 
 
 def tile_bbox(z: int, x: int, y: int) -> list[float]:
@@ -51,10 +49,12 @@ def tile_bbox(z: int, x: int, y: int) -> list[float]:
 
     def y_to_lat(ty: float) -> float:
         n_pi = math.pi - 2.0 * math.pi * ty / n
+
         return math.degrees(math.atan(math.sinh(n_pi)))
 
     north = y_to_lat(y)
     south = y_to_lat(y + 1)
+
     return [west, south, east, north]
 
 
@@ -63,51 +63,62 @@ def tile_id(z: int, x: int, y: int) -> str:
 
 
 def read_table(path: Path) -> pa.Table:
-    raw = path.read_bytes()
     try:
         return feather.read_table(path)
     except Exception:
         pass
+
     try:
-        reader = ipc.open_file(pa.py_buffer(raw))
-        return reader.read_all()
+        return ipc.open_file(pa.memory_map(str(path))).read_all()
     except Exception:
-        reader = ipc.open_stream(pa.py_buffer(raw))
-        return reader.read_all()
+        return ipc.open_stream(pa.memory_map(str(path))).read_all()
 
 
 def geometry_field_index(table: pa.Table, name: str) -> int:
     names = table.schema.names
     if name in names:
         return names.index(name)
+
     for i, field in enumerate(table.schema):
         meta = field.metadata or {}
         if meta.get(b"ARROW:extension:name") in (GEOARROW_POINT, b"geoarrow.multipoint"):
             return i
+
     raise SystemExit(f"geometry column '{name}' not found")
 
 
 def extract_lonlat(column: pa.ChunkedArray) -> tuple[np.ndarray, np.ndarray]:
     """Return lon/lat float64 arrays from FixedSizeList[2] or struct{x,y}/struct{lon,lat}."""
     combined = column.combine_chunks()
+    if isinstance(combined, pa.ChunkedArray):
+        combined = (
+            pa.concat_arrays(combined.chunks)
+            if combined.num_chunks
+            else pa.array([], type=combined.type)
+        )
+
+    if isinstance(combined, pa.ExtensionArray):
+        combined = combined.storage
+
     t = combined.type
 
     if pa.types.is_fixed_size_list(t) and t.list_size == 2:
-        values = combined.values.to_numpy(zero_copy_only=False)
-        lon = values[0::2].astype(np.float64, copy=False)
-        lat = values[1::2].astype(np.float64, copy=False)
+        # `.values` ignores the array offset, so slice it back in by hand.
+        values = combined.values.slice(combined.offset * 2, len(combined) * 2)
+        values = values.to_numpy(zero_copy_only=False)
+        lon = values[0::2].astype(np.float64)
+        lat = values[1::2].astype(np.float64)
+
         return lon, lat
 
     if pa.types.is_struct(t):
         names = [f.name for f in t]
-        if "x" in names and "y" in names:
-            lon = combined.field("x").to_numpy(zero_copy_only=False).astype(np.float64)
-            lat = combined.field("y").to_numpy(zero_copy_only=False).astype(np.float64)
-            return lon, lat
-        if "lon" in names and "lat" in names:
-            lon = combined.field("lon").to_numpy(zero_copy_only=False).astype(np.float64)
-            lat = combined.field("lat").to_numpy(zero_copy_only=False).astype(np.float64)
-            return lon, lat
+        for x_name, y_name in (("x", "y"), ("lon", "lat")):
+            if x_name in names and y_name in names:
+                lon = combined.field(x_name).to_numpy(zero_copy_only=False).astype(np.float64)
+                lat = combined.field(y_name).to_numpy(zero_copy_only=False).astype(np.float64)
+
+                return lon, lat
 
     raise SystemExit(
         "geometry must be FixedSizeList[2]<float> or struct {x,y} / {lon,lat}"
@@ -119,13 +130,14 @@ def make_point_array(lon: np.ndarray, lat: np.ndarray) -> pa.Array:
     interleaved[0::2] = lon
     interleaved[1::2] = lat
     values = pa.array(interleaved, type=pa.float64())
-    return pa.FixedSizeListArray.from_arrays(values, 2)
+
+    return pa.FixedSizeListArray.from_arrays(values, type=POINT_TYPE)
 
 
 def point_field(name: str) -> pa.Field:
     return pa.field(
         name,
-        pa.list_(pa.field("xy", pa.float64()), 2),
+        POINT_TYPE,
         nullable=False,
         metadata={
             b"ARROW:extension:name": GEOARROW_POINT,
@@ -134,363 +146,224 @@ def point_field(name: str) -> pa.Field:
     )
 
 
-def write_leaf(
-    out_dir: Path,
-    z: int,
-    x: int,
-    y: int,
-    table: pa.Table,
-    indices: np.ndarray,
-    geom_name: str,
-    ids: np.ndarray,
-) -> dict:
-    subset = table.take(pa.array(indices))
-    id_col = pa.array(ids[indices], type=pa.uint64())
-    # Replace geometry with interleaved geoarrow.point
-    lon, lat = extract_lonlat(subset.column(geom_name))
-    geom = make_point_array(lon, lat)
+def spread_bits(values: np.ndarray) -> np.ndarray:
+    """Spread the low 32 bits of each value so they occupy the even bit positions."""
+    v = values.astype(np.uint64)
+    for shift, mask in (
+        (16, 0x0000FFFF0000FFFF),
+        (8, 0x00FF00FF00FF00FF),
+        (4, 0x0F0F0F0F0F0F0F0F),
+        (2, 0x3333333333333333),
+        (1, 0x5555555555555555),
+    ):
+        v = (v | (v << np.uint64(shift))) & np.uint64(mask)
 
-    arrays = []
-    fields = []
-    for i, field in enumerate(subset.schema):
-        if field.name == geom_name:
-            fields.append(point_field(geom_name))
-            arrays.append(geom)
-        else:
-            fields.append(field)
-            arrays.append(subset.column(i))
-    fields.append(pa.field(ID_FIELD, pa.uint64(), nullable=False))
-    arrays.append(id_col)
-
-    out = pa.Table.from_arrays(arrays, schema=pa.schema(fields))
-    rel = f"{z}/{x}/{y}.feather"
-    path = out_dir / rel
-    path.parent.mkdir(parents=True, exist_ok=True)
-    feather.write_feather(out, path, compression="uncompressed")
-    return {
-        "z": z,
-        "x": x,
-        "y": y,
-        "path": rel,
-        "bbox": tile_bbox(z, x, y),
-        "count": len(indices),
-        "leaf": True,
-        "children": [],
-    }
+    return v
 
 
-def write_parent(
-    out_dir: Path,
-    z: int,
-    x: int,
-    y: int,
-    lon: np.ndarray,
-    lat: np.ndarray,
-    ids: np.ndarray,
-    geom_name: str,
-    sample_n: int,
-) -> dict:
-    n = lon.size
-    if n > sample_n:
-        pick = np.array(random.sample(range(n), sample_n), dtype=np.int64)
-        lon = lon[pick]
-        lat = lat[pick]
-        ids = ids[pick]
+def morton_keys(lon: np.ndarray, lat: np.ndarray) -> np.ndarray:
+    """Morton key of each point's XYZ tile at MAX_ZOOM (x in even bits, y in odd).
 
-    geom = make_point_array(lon, lat)
-    out = pa.table(
-        {
-            geom_name: geom,
-            ID_FIELD: pa.array(ids, type=pa.uint64()),
-        },
-        schema=pa.schema(
-            [
-                point_field(geom_name),
-                pa.field(ID_FIELD, pa.uint64(), nullable=False),
-            ]
-        ),
-    )
-    rel = f"{z}/{x}/{y}.feather"
-    path = out_dir / rel
-    path.parent.mkdir(parents=True, exist_ok=True)
-    feather.write_feather(out, path, compression="uncompressed")
-    return {
-        "z": z,
-        "x": x,
-        "y": y,
-        "path": rel,
-        "bbox": tile_bbox(z, x, y),
-        "count": int(lon.size),
-        "leaf": False,
-        "children": [],
-    }
+    Sorting by this key makes every quadtree tile, at any zoom, a contiguous run.
+    """
+    n = 1 << MAX_ZOOM
+    keys = np.empty(lon.size, dtype=np.uint64)
+
+    for start in range(0, lon.size, QUANTIZE_CHUNK):
+        end = min(lon.size, start + QUANTIZE_CHUNK)
+        chunk_lon = lon[start:end]
+        chunk_lat = np.clip(lat[start:end], -MERCATOR_MAX_LAT, MERCATOR_MAX_LAT)
+
+        x = np.floor((chunk_lon + 180.0) / 360.0 * n)
+        sin_y = np.sin(np.radians(chunk_lat))
+        y = np.floor((0.5 - np.log((1 + sin_y) / (1 - sin_y)) / (4 * math.pi)) * n)
+
+        # NaN coordinates land in tile 0 rather than poisoning the cast.
+        xi = np.clip(np.nan_to_num(x), 0, n - 1).astype(np.uint64)
+        yi = np.clip(np.nan_to_num(y), 0, n - 1).astype(np.uint64)
+        keys[start:end] = spread_bits(xi) | (spread_bits(yi) << np.uint64(1))
+
+    return keys
 
 
-def covering_tiles(z: int, west: float, south: float, east: float, north: float):
-    x0, y1 = lonlat_to_tile(west, south, z)
-    x1, y0 = lonlat_to_tile(east, north, z)
-    if x0 > x1:
-        x0, x1 = x1, x0
-    if y0 > y1:
-        y0, y1 = y1, y0
-    return [(z, x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)]
+def decode_prefix(prefix: int, z: int) -> tuple[int, int]:
+    """Tile x/y from the top 2*z bits of a Morton key."""
+    x = y = 0
+    for bit in range(z):
+        x |= ((prefix >> (2 * bit)) & 1) << bit
+        y |= ((prefix >> (2 * bit + 1)) & 1) << bit
+
+    return x, y
 
 
-def minimal_roots(west: float, south: float, east: float, north: float):
-    z = 0
-    tiles = covering_tiles(z, west, south, east, north)
-    while z < 22:
-        nxt = covering_tiles(z + 1, west, south, east, north)
-        if len(tiles) == 1 and len(nxt) == 1:
-            z += 1
-            tiles = nxt
-            continue
-        break
-    return tiles
+def root_tile(sorted_keys: np.ndarray) -> tuple[int, int, int, int]:
+    """Deepest single tile containing every point: (z, x, y, key prefix)."""
+    first = int(sorted_keys[0])
+    last = int(sorted_keys[-1])
+    z = MAX_ZOOM
+    while z > 0 and (first >> (2 * (MAX_ZOOM - z))) != (last >> (2 * (MAX_ZOOM - z))):
+        z -= 1
+
+    prefix = first >> (2 * (MAX_ZOOM - z))
+    x, y = decode_prefix(prefix, z)
+
+    return z, x, y, prefix
 
 
-def partition_indices(
-    lon: np.ndarray,
-    lat: np.ndarray,
-    indices: np.ndarray,
-    z: int,
-    x: int,
-    y: int,
-) -> dict[tuple[int, int], np.ndarray]:
-    """Split indices into the four child tiles at z+1."""
-    buckets: dict[tuple[int, int], list[int]] = {
-        (x * 2, y * 2): [],
-        (x * 2 + 1, y * 2): [],
-        (x * 2, y * 2 + 1): [],
-        (x * 2 + 1, y * 2 + 1): [],
-    }
-    cz = z + 1
-    for idx in indices:
-        cx, cy = lonlat_to_tile(float(lon[idx]), float(lat[idx]), cz)
-        # Clamp into this parent's children (numerical edge cases)
-        cx = min(max(cx, x * 2), x * 2 + 1)
-        cy = min(max(cy, y * 2), y * 2 + 1)
-        buckets[(cx, cy)].append(int(idx))
-    return {k: np.array(v, dtype=np.int64) for k, v in buckets.items() if v}
+def plan_tree(
+    sorted_keys: np.ndarray, max_points: int
+) -> tuple[str, dict[str, dict], list[tuple[int, int, bool]]]:
+    """Plan the quadtree without touching the data.
 
+    Returns the root id, the manifest tiles, and per record batch (in batch
+    order) the [start, end) run of the sorted order it draws from plus whether
+    it is a leaf.
+    """
+    tiles: dict[str, dict] = {}
+    runs: list[tuple[int, int, bool]] = []
 
-def build_leaves(
-    out_dir: Path,
-    table: pa.Table,
-    lon: np.ndarray,
-    lat: np.ndarray,
-    ids: np.ndarray,
-    geom_name: str,
-    max_points: int,
-    z: int,
-    x: int,
-    y: int,
-    indices: np.ndarray,
-    tiles: dict[str, dict],
-) -> str | None:
-    if indices.size == 0:
-        return None
+    def build(z: int, x: int, y: int, prefix: int, start: int, end: int) -> str:
+        tid = tile_id(z, x, y)
+        size = end - start
+        leaf = size <= max_points or z == MAX_ZOOM
+        entry = {
+            "z": z,
+            "x": x,
+            "y": y,
+            "batch": len(runs),
+            "bbox": tile_bbox(z, x, y),
+            "count": size if leaf else min(max_points, size),
+            "leaf": leaf,
+            "children": [],
+        }
+        tiles[tid] = entry
+        runs.append((start, end, leaf))
+        if leaf:
+            return tid
 
-    tid = tile_id(z, x, y)
-    if indices.size <= max_points:
-        tiles[tid] = write_leaf(
-            out_dir, z, x, y, table, indices, geom_name, ids
+        # The four children are consecutive runs; find the three inner boundaries.
+        shift = 2 * (MAX_ZOOM - z - 1)
+        child_prefix = prefix << 2
+        inner = np.array(
+            [(child_prefix + quad) << shift for quad in (1, 2, 3)], dtype=np.uint64
         )
+        cuts = np.searchsorted(sorted_keys[start:end], inner, side="left")
+        bounds = [start, *(start + int(c) for c in cuts), end]
+
+        for quad in range(4):
+            child_start, child_end = bounds[quad], bounds[quad + 1]
+            if child_start == child_end:
+                continue
+
+            entry["children"].append(
+                build(
+                    z + 1,
+                    x * 2 + (quad & 1),
+                    y * 2 + (quad >> 1),
+                    child_prefix + quad,
+                    child_start,
+                    child_end,
+                )
+            )
+
         return tid
 
-    children = []
-    for (cx, cy), child_idx in partition_indices(lon, lat, indices, z, x, y).items():
-        child_id = build_leaves(
-            out_dir,
-            table,
-            lon,
-            lat,
-            ids,
-            geom_name,
-            max_points,
-            z + 1,
-            cx,
-            cy,
-            child_idx,
-            tiles,
-        )
-        if child_id:
-            children.append(child_id)
+    z, x, y, prefix = root_tile(sorted_keys)
+    root_id = build(z, x, y, prefix, 0, sorted_keys.size)
 
-    if not children:
-        return None
-
-    # Placeholder parent; filled in pass 2
-    tiles[tid] = {
-        "z": z,
-        "x": x,
-        "y": y,
-        "path": f"{z}/{x}/{y}.feather",
-        "bbox": tile_bbox(z, x, y),
-        "count": 0,
-        "leaf": False,
-        "children": children,
-    }
-    return tid
+    return root_id, tiles, runs
 
 
-def reservoir_from_leaves(
-    out_dir: Path,
-    tiles: dict[str, dict],
-    node_id: str,
-    geom_name: str,
-    max_points: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Reservoir-sample lon/lat/id from descendant leaves (bounded RAM)."""
-    node = tiles[node_id]
-    if node["leaf"]:
-        table = feather.read_table(out_dir / node["path"])
-        lon, lat = extract_lonlat(table.column(geom_name))
-        ids = table.column(ID_FIELD).to_numpy(zero_copy_only=False).astype(np.uint64)
-        return lon, lat, ids
+def attribute_columns(
+    table: pa.Table, geom_index: int
+) -> tuple[list[pa.Field], list[pa.ChunkedArray]]:
+    """Non-geometry columns, dictionary-decoded so the file has no dictionary batches."""
+    fields: list[pa.Field] = []
+    columns: list[pa.ChunkedArray] = []
 
-    sample_lon: list[float] = []
-    sample_lat: list[float] = []
-    sample_ids: list[int] = []
-    seen = 0
+    for i, field in enumerate(table.schema):
+        if i == geom_index:
+            continue
 
-    def consider(lon_a, lat_a, ids_a):
-        nonlocal seen
-        for i in range(lon_a.size):
-            seen += 1
-            if len(sample_lon) < max_points:
-                sample_lon.append(float(lon_a[i]))
-                sample_lat.append(float(lat_a[i]))
-                sample_ids.append(int(ids_a[i]))
-            else:
-                j = random.randint(0, seen - 1)
-                if j < max_points:
-                    sample_lon[j] = float(lon_a[i])
-                    sample_lat[j] = float(lat_a[i])
-                    sample_ids[j] = int(ids_a[i])
+        column = table.column(i)
+        if pa.types.is_dictionary(field.type):
+            column = column.cast(field.type.value_type)
+            field = pa.field(
+                field.name, field.type.value_type, field.nullable, field.metadata
+            )
 
-    stack = list(node["children"])
-    while stack:
-        cid = stack.pop()
-        child = tiles[cid]
-        if child["leaf"]:
-            table = feather.read_table(out_dir / child["path"])
-            lon, lat = extract_lonlat(table.column(geom_name))
-            ids = table.column(ID_FIELD).to_numpy(zero_copy_only=False).astype(np.uint64)
-            consider(lon, lat, ids)
-        else:
-            stack.extend(child["children"])
+        fields.append(field)
+        columns.append(column)
 
-    return (
-        np.array(sample_lon, dtype=np.float64),
-        np.array(sample_lat, dtype=np.float64),
-        np.array(sample_ids, dtype=np.uint64),
-    )
+    return fields, columns
 
 
-def fill_parents(
-    out_dir: Path,
-    tiles: dict[str, dict],
-    node_id: str,
-    geom_name: str,
-    max_points: int,
-) -> None:
-    node = tiles[node_id]
-    if node["leaf"]:
-        return
-    for child_id in node["children"]:
-        fill_parents(out_dir, tiles, child_id, geom_name, max_points)
+def take_array(column: pa.ChunkedArray, indices: pa.Array) -> pa.Array:
+    taken = column.take(indices)
+    if isinstance(taken, pa.ChunkedArray):
+        if taken.num_chunks == 1:
+            return taken.chunk(0)
 
-    lon, lat, ids = reservoir_from_leaves(
-        out_dir, tiles, node_id, geom_name, max_points
-    )
-    written = write_parent(
-        out_dir,
-        node["z"],
-        node["x"],
-        node["y"],
-        lon,
-        lat,
-        ids,
-        geom_name,
-        max_points,
-    )
-    written["children"] = node["children"]
-    tiles[node_id] = written
+        if taken.num_chunks == 0:
+            return pa.array([], type=taken.type)
+
+        return pa.concat_arrays(taken.chunks)
+
+    return taken
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--input", required=True, type=Path)
-    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument(
+        "--out", required=True, type=Path, help="output Arrow IPC file (e.g. points.tiles.arrow)"
+    )
     parser.add_argument("--max-points", type=int, default=65536)
     parser.add_argument("--geometry-field", default="geometry")
+    parser.add_argument(
+        "--geometry-only",
+        action="store_true",
+        help="write only the geometry column (drop attributes)",
+    )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
 
-    random.seed(args.seed)
+    if args.max_points < 1:
+        raise SystemExit("--max-points must be at least 1")
+
+    if args.out.is_dir():
+        raise SystemExit(f"--out must be a file path, but {args.out} is a directory")
+
+    started = time.monotonic()
+
+    def log(message: str) -> None:
+        print(f"[{time.monotonic() - started:7.1f}s] {message}", file=sys.stderr, flush=True)
+
     table = read_table(args.input)
-    geom_i = geometry_field_index(table, args.geometry_field)
-    geom_name = table.schema.field(geom_i).name
-    lon, lat = extract_lonlat(table.column(geom_i))
-    n = lon.size
-    if n == 0:
+    geom_index = geometry_field_index(table, args.geometry_field)
+    geom_name = table.schema.field(geom_index).name
+    lon, lat = extract_lonlat(table.column(geom_index))
+    if lon.size == 0:
         raise SystemExit("no points in input")
 
-    ids = np.arange(n, dtype=np.uint64)
-    west, east = float(lon.min()), float(lon.max())
-    south, north = float(lat.min()), float(lat.max())
-    # pad degenerate extent
-    if west == east:
-        west -= 1e-6
-        east += 1e-6
-    if south == north:
-        south -= 1e-6
-        north += 1e-6
+    log(f"read {lon.size:,} points from {args.input}")
 
-    roots = minimal_roots(west, south, east, north)
-    args.out.mkdir(parents=True, exist_ok=True)
-    tiles: dict[str, dict] = {}
-    root_ids: list[str] = []
+    # Pass 1: one sort, then plan every tile as a run of the sorted order.
+    keys = morton_keys(lon, lat)
+    order = np.argsort(keys, kind="stable")
+    sorted_keys = keys[order]
+    del keys
+    root_id, tiles, runs = plan_tree(sorted_keys, args.max_points)
+    del sorted_keys
+    leaves = sum(1 for _, _, leaf in runs if leaf)
+    log(f"planned {len(runs):,} tiles ({leaves:,} leaves), root {root_id}")
 
-    # Assign each point to a root tile, then recurse
-    root_buckets: dict[tuple[int, int, int], list[int]] = {r: [] for r in roots}
-    for i in range(n):
-        # find which root contains the point
-        placed = False
-        for z, x, y in roots:
-            tx, ty = lonlat_to_tile(float(lon[i]), float(lat[i]), z)
-            if (tx, ty) == (x, y):
-                root_buckets[(z, x, y)].append(i)
-                placed = True
-                break
-        if not placed:
-            # fallback: first root (numerical edge)
-            z, x, y = roots[0]
-            root_buckets[(z, x, y)].append(i)
-
-    for (z, x, y), idxs in root_buckets.items():
-        if not idxs:
-            continue
-        rid = build_leaves(
-            args.out,
-            table,
-            lon,
-            lat,
-            ids,
-            geom_name,
-            args.max_points,
-            z,
-            x,
-            y,
-            np.array(idxs, dtype=np.int64),
-            tiles,
-        )
-        if rid:
-            root_ids.append(rid)
-
-    for rid in root_ids:
-        fill_parents(args.out, tiles, rid, geom_name, args.max_points)
+    if args.geometry_only:
+        attr_fields, attr_columns = [], []
+    else:
+        attr_fields, attr_columns = attribute_columns(table, geom_index)
 
     manifest = {
         "version": 1,
@@ -498,15 +371,49 @@ def main(argv: list[str] | None = None) -> int:
         "crs": "EPSG:4326",
         "geometryField": geom_name,
         "maxPointsPerTile": args.max_points,
-        "roots": root_ids,
+        "roots": [root_id],
         "tiles": tiles,
     }
-    (args.out / "manifest.json").write_text(json.dumps(manifest))
-    print(
-        f"wrote {len(tiles)} tiles ({sum(1 for t in tiles.values() if t['leaf'])} leaves) "
-        f"→ {args.out}",
-        file=sys.stderr,
+    schema = pa.schema(
+        [point_field(geom_name), *attr_fields],
+        metadata={MANIFEST_KEY: json.dumps(manifest, separators=(",", ":"))},
     )
+
+    # Pass 2: write one record batch per tile, in batch-index order.
+    rng = np.random.default_rng(args.seed)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    rows_written = 0
+    last_report = time.monotonic()
+
+    with pa.OSFile(str(args.out), "wb") as sink, ipc.new_file(sink, schema) as writer:
+        for batch_index, (start, end, leaf) in enumerate(runs):
+            if leaf:
+                rows = order[start:end]
+            else:
+                # Parents are a row subsample of their subtree, kept in sorted order.
+                picks = rng.choice(end - start, size=args.max_points, replace=False)
+                picks.sort()
+                rows = order[start + picks]
+
+            arrays = [make_point_array(lon[rows], lat[rows])]
+            if attr_columns:
+                indices = pa.array(rows, type=pa.int64())
+                arrays.extend(take_array(column, indices) for column in attr_columns)
+
+            writer.write_batch(pa.RecordBatch.from_arrays(arrays, schema=schema))
+            rows_written += rows.size
+
+            now = time.monotonic()
+            if now - last_report >= 5:
+                last_report = now
+                log(f"wrote {batch_index + 1:,}/{len(runs):,} tiles")
+
+    size_mb = args.out.stat().st_size / 1e6
+    log(
+        f"wrote {len(runs):,} tiles ({leaves:,} leaves), {rows_written:,} rows, "
+        f"{size_mb:,.1f} MB -> {args.out}"
+    )
+
     return 0
 
 

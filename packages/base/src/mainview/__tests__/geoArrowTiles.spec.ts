@@ -18,7 +18,7 @@ function manifest(): IGeoArrowTileManifest {
         z: 1,
         x: 0,
         y: 0,
-        path: '1/0/0.feather',
+        batch: 0,
         bbox: [-180, -85, 0, 85],
         count: 50,
         leaf: false,
@@ -28,7 +28,7 @@ function manifest(): IGeoArrowTileManifest {
         z: 2,
         x: 0,
         y: 0,
-        path: '2/0/0.feather',
+        batch: 1,
         bbox: [-180, 0, -90, 85],
         count: 40,
         leaf: true,
@@ -38,7 +38,7 @@ function manifest(): IGeoArrowTileManifest {
         z: 2,
         x: 0,
         y: 1,
-        path: '2/0/1.feather',
+        batch: 2,
         bbox: [-180, -85, -90, 0],
         count: 40,
         leaf: true,
@@ -53,12 +53,33 @@ describe('parseGeoArrowManifest', () => {
     const parsed = manifest();
     expect(parsed.roots).toEqual(['1/0/0']);
     expect(parsed.tiles['2/0/0'].leaf).toBe(true);
+    expect(parsed.tiles['2/0/0'].batch).toBe(1);
   });
 
   it('rejects missing roots', () => {
     expect(() =>
       parseGeoArrowManifest({ version: 1, tiles: {}, roots: [] }),
     ).toThrow(/no roots/);
+  });
+
+  it('rejects a tile without batch', () => {
+    expect(() =>
+      parseGeoArrowManifest({
+        version: 1,
+        roots: ['0/0/0'],
+        tiles: {
+          '0/0/0': {
+            z: 0,
+            x: 0,
+            y: 0,
+            bbox: [-180, -85, 180, 85],
+            count: 1,
+            leaf: true,
+            children: [],
+          },
+        },
+      }),
+    ).toThrow(/batch/);
   });
 });
 

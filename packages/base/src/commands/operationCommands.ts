@@ -393,7 +393,7 @@ export function addLayerCreationCommands(options: {
       id: LayerCreationCommandIDs.newGeoArrowLayerWithParams,
       label: 'New GeoArrow Layer From Parameters',
       caption:
-        'Add a new deck.gl GeoArrow point layer (tiles directory path) and add it to the given JupyterGIS file',
+        'Add a new deck.gl GeoArrow point layer (quadtiled .arrow path) and add it to the given JupyterGIS file',
       sourceType: 'GeoArrowSource',
       layerType: 'GeoArrowLayer',
       sourceSchema: {

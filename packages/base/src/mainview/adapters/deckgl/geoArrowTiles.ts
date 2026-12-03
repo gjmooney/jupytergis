@@ -2,6 +2,8 @@
 
 export const GEOARROW_MAX_RESIDENT_POINTS = 10_000_000;
 export const GEOARROW_REFINE_BIAS = 1;
+/** Arrow schema metadata key holding the JSON tile manifest. */
+export const GEOARROW_TILES_METADATA_KEY = 'jupytergis:quadtiles';
 
 export type BBox = [west: number, south: number, east: number, north: number];
 
@@ -9,9 +11,10 @@ export interface IGeoArrowTileEntry {
   z: number;
   x: number;
   y: number;
-  path: string;
+  /** Index of this tile's record batch in the Arrow IPC file. */
+  batch: number;
   bbox: BBox;
-  /** Rows in this feather file (not subtree population). */
+  /** Rows in this tile's record batch (not subtree population). */
   count: number;
   leaf: boolean;
   children: string[];
@@ -91,11 +94,16 @@ export function parseGeoArrowManifest(value: unknown): IGeoArrowTileManifest {
         })
       : [];
 
+    const batch = asNumber(e.batch, `${id}.batch`);
+    if (!Number.isInteger(batch) || batch < 0) {
+      throw new Error(`Invalid GeoArrow manifest ${id}.batch`);
+    }
+
     tiles[id] = {
       z: asNumber(e.z, `${id}.z`),
       x: asNumber(e.x, `${id}.x`),
       y: asNumber(e.y, `${id}.y`),
-      path: typeof e.path === 'string' ? e.path : `${id}.feather`,
+      batch,
       bbox: asBBox(e.bbox),
       count: asNumber(e.count, `${id}.count`),
       leaf: Boolean(e.leaf),

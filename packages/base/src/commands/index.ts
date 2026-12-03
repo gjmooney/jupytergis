@@ -1139,7 +1139,7 @@ export function addCommands(
   commands.addCommand(CommandIDs.openNewGeoArrowLayerDialog, {
     label: trans.__('GeoArrow (Deck.gl)'),
     caption:
-      'Open a dialog to create a new deck.gl GeoArrow point layer from an XYZ tiles directory.',
+      'Open a dialog to create a new deck.gl GeoArrow point layer from a quadtiled GeoArrow .arrow file.',
     describedBy: {
       args: {
         type: 'object',

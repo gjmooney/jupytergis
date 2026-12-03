@@ -7,7 +7,7 @@ import type {
   IGeoJSONSource,
 } from '@jupytergis/schema';
 import { PathExt } from '@jupyterlab/coreutils';
-import { tableFromIPC, type RecordBatch, type Table } from 'apache-arrow';
+import type { RecordBatch } from 'apache-arrow';
 import type { Map as MlMap } from 'maplibre-gl';
 
 import { errorMessage, fetchWithProxies } from '@/src/tools';
@@ -20,6 +20,7 @@ import {
   type LogFn,
   type RecordGetter,
 } from './createDeckLayers';
+import { GeoArrowRangeFile } from './geoArrowRangeFile';
 import {
   GEOARROW_MAX_RESIDENT_POINTS,
   parseGeoArrowManifest,
@@ -30,7 +31,7 @@ import {
 } from './geoArrowTiles';
 
 interface IGeoArrowSourceState {
-  rootPath: string;
+  file: GeoArrowRangeFile;
   manifest: IGeoArrowTileManifest;
   /** Decoded resident tiles (tile id → batch). */
   tiles: Map<string, RecordBatch>;
@@ -325,19 +326,34 @@ export class DeckOverlayHost {
     if (path.startsWith('http://') || path.startsWith('https://')) {
       this._log(
         'error',
-        `MapLibreDeck: geoarrow source "${source.name ?? id}" must be a local Contents tiles directory (got URL).`,
+        `MapLibreDeck: geoarrow source "${source.name ?? id}" must be a local Contents path to a .arrow file (got URL).`,
+      );
+      return undefined;
+    }
+
+    if (!this._model.contentsManager) {
+      this._log(
+        'error',
+        `MapLibreDeck: geoarrow source "${source.name ?? id}" needs ContentsManager.`,
       );
       return undefined;
     }
 
     try {
-      const rootPath = this._resolvePath(path);
-      const manifestRaw = await this._readLocalJson(
-        PathExt.join(path, 'manifest.json'),
-      );
-      const manifest = parseGeoArrowManifest(manifestRaw);
+      const absolutePath = this._resolvePath(path);
+      const url = await this._model.contentsManager.getDownloadUrl(absolutePath);
+      const file = await GeoArrowRangeFile.open(url);
+      const manifestJson = file.manifestJson;
+      if (!manifestJson) {
+        throw new Error(
+          'file is missing jupytergis:quadtiles schema metadata (not a quadtiled GeoArrow file)',
+        );
+      }
+
+      const manifest = parseGeoArrowManifest(JSON.parse(manifestJson));
+
       return {
-        rootPath,
+        file,
         manifest,
         tiles: new Map(),
         lru: [],
@@ -346,7 +362,7 @@ export class DeckOverlayHost {
     } catch (error) {
       this._log(
         'error',
-        `MapLibreDeck: geoarrow source "${source.name ?? id}" could not load manifest: ${errorMessage(error)}`,
+        `MapLibreDeck: geoarrow source "${source.name ?? id}" could not open quadtiled file: ${errorMessage(error)}`,
       );
       return undefined;
     }
@@ -399,13 +415,11 @@ export class DeckOverlayHost {
     }
 
     try {
-      const absolute = PathExt.join(state.rootPath, tile.path);
-      const buffer = await this._readLocalBinary(absolute, signal);
+      const batch = await state.file.readBatch(tile.batch, signal);
       if (signal.aborted) {
         return;
       }
 
-      const batch = tableToBatch(tableFromIPC(new Uint8Array(buffer)));
       this._ensureBudget(state, tile.count);
       state.tiles.set(id, batch);
       state.residentPoints += tile.count;
@@ -456,23 +470,6 @@ export class DeckOverlayHost {
     return PathExt.resolve(PathExt.dirname(this._model.filePath), path);
   }
 
-  private async _readLocalBinary(
-    absolutePath: string,
-    signal: AbortSignal,
-  ): Promise<ArrayBuffer> {
-    if (!this._model.contentsManager) {
-      throw new Error('ContentsManager is not initialized.');
-    }
-
-    const url = await this._model.contentsManager.getDownloadUrl(absolutePath);
-    const response = await fetch(url, { signal });
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status} fetching ${absolutePath}`);
-    }
-
-    return response.arrayBuffer();
-  }
-
   private readonly _model: IJupyterGISModel;
   private readonly _log: LogFn;
   private _overlay?: MapLibreOverlay;
@@ -491,14 +488,4 @@ export class DeckOverlayHost {
 
 function tileKey(tile: IGeoArrowTileEntry): string {
   return `${tile.z}/${tile.x}/${tile.y}`;
-}
-
-function tableToBatch(table: Table): RecordBatch {
-  // Tiler writes one batch per feather; use the first if multiple somehow appear.
-  const batch = table.batches[0];
-  if (!batch) {
-    throw new Error('Arrow table has no record batches');
-  }
-
-  return batch;
 }

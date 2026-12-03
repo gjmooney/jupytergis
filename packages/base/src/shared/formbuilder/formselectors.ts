@@ -83,7 +83,7 @@ export function getSourceTypeForm(
       SourceForm = SourcePropertiesForm;
       break;
     case 'GeoArrowSource':
-      // Plain string path to a tiles directory (validate via manifest at load).
+      // Plain string path to a quadtiled .arrow file (validated at load).
       SourceForm = SourcePropertiesForm;
       break;
 
