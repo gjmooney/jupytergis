@@ -1,9 +1,19 @@
+import type { RecordBatch } from 'apache-arrow';
+
 /** GeoArrow XYZ tile manifest parse + viewport selection. */
 
 export const GEOARROW_MAX_RESIDENT_POINTS = 10_000_000;
 export const GEOARROW_REFINE_BIAS = 1;
+/** Max rows to sample for symbology attribute domains / classification. */
+export const GEOARROW_PROPERTY_SAMPLE_ROWS = 50_000;
 /** Arrow schema metadata key holding the JSON tile manifest. */
 export const GEOARROW_TILES_METADATA_KEY = 'jupytergis:quadtiles';
+
+/** Minimal file interface used when sampling attribute domains via Range. */
+export interface IGeoArrowBatchSource {
+  numRecordBatches: number;
+  readBatch(index: number, signal: AbortSignal): Promise<RecordBatch>;
+}
 
 export type BBox = [west: number, south: number, east: number, north: number];
 
@@ -184,6 +194,102 @@ export function selectGeoArrowTiles(
   }
 
   return selected;
+}
+
+/**
+ * Sample non-geometry attribute domains from the start of a quadtiled Arrow file.
+ * Walks batches from index 0 (root overview first) up to `maxRows` rows.
+ */
+export async function sampleGeoArrowProperties(
+  file: IGeoArrowBatchSource,
+  options: {
+    geometryField?: string;
+    maxRows?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<Record<string, Set<unknown>>> {
+  const geometryField = options.geometryField?.trim() || 'geometry';
+  const maxRows = options.maxRows ?? GEOARROW_PROPERTY_SAMPLE_ROWS;
+  const signal = options.signal ?? new AbortController().signal;
+  const result: Record<string, Set<unknown>> = {};
+  let sampled = 0;
+
+  for (
+    let batchIndex = 0;
+    batchIndex < file.numRecordBatches && sampled < maxRows;
+    batchIndex++
+  ) {
+    const batch = await file.readBatch(batchIndex, signal);
+    const fieldNames = batch.schema.fields
+      .map((field) => field.name)
+      .filter((name) => name !== geometryField);
+
+    for (const name of fieldNames) {
+      if (!result[name]) {
+        result[name] = new Set();
+      }
+    }
+
+    const remaining = maxRows - sampled;
+    const rows = Math.min(batch.numRows, remaining);
+    for (let i = 0; i < rows; i++) {
+      const row = batch.get(i) as Record<string, unknown> | null;
+      if (!row) {
+        continue;
+      }
+
+      for (const name of fieldNames) {
+        const value = row[name];
+        if (
+          value === null ||
+          typeof value === 'string' ||
+          typeof value === 'number' ||
+          typeof value === 'boolean'
+        ) {
+          result[name].add(value);
+        } else if (typeof value === 'bigint') {
+          result[name].add(Number(value));
+        }
+      }
+    }
+
+    sampled += rows;
+  }
+
+  return result;
+}
+
+/**
+ * Collect plain row objects from resident tile batches for grammar classification.
+ */
+export function sampleRowsFromBatches(
+  batches: Iterable<RecordBatch>,
+  maxRows: number = GEOARROW_PROPERTY_SAMPLE_ROWS,
+): Record<string, unknown>[] {
+  const rows: Record<string, unknown>[] = [];
+
+  for (const batch of batches) {
+    for (let i = 0; i < batch.numRows && rows.length < maxRows; i++) {
+      const row = batch.get(i);
+      if (!row) {
+        continue;
+      }
+
+      if (typeof (row as { toJSON?: () => unknown }).toJSON === 'function') {
+        rows.push(
+          (row as { toJSON: () => Record<string, unknown> }).toJSON() ?? {},
+        );
+      } else {
+        rows.push(row as Record<string, unknown>);
+      }
+    }
+
+    if (rows.length >= maxRows) {
+      break;
+    }
+  }
+
+  return rows;
 }
 
 /**

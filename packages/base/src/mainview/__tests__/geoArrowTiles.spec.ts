@@ -1,10 +1,43 @@
+import * as fs from 'fs';
+import * as path from 'path';
+
+import { GeoArrowRangeFile } from '../adapters/deckgl/geoArrowRangeFile';
 import {
   arrowRowToIdentifyProps,
   bboxesIntersect,
   parseGeoArrowManifest,
+  sampleGeoArrowProperties,
+  sampleRowsFromBatches,
   selectGeoArrowTiles,
   type IGeoArrowTileManifest,
 } from '../adapters/deckgl/geoArrowTiles';
+
+const FIXTURE = fs.readFileSync(
+  path.join(__dirname, 'fixtures', 'geoarrow_range_sample.arrow'),
+);
+
+function mockRangeFetch(file: Uint8Array) {
+  return jest.fn(async (_url: string, init?: RequestInit) => {
+    const range = (init?.headers as Record<string, string> | undefined)?.Range;
+    const [, startStr, endStr] = range!.match(/^bytes=(\d+)-(\d+)$/)!;
+    const start = Number(startStr);
+    const end = Number(endStr);
+    const slice = file.subarray(start, end + 1);
+
+    return {
+      status: 206,
+      headers: {
+        get: (name: string) =>
+          name.toLowerCase() === 'content-range'
+            ? `bytes ${start}-${end}/${file.byteLength}`
+            : null,
+      },
+      body: null,
+      arrayBuffer: async () =>
+        slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+    } as unknown as Response;
+  });
+}
 
 function manifest(): IGeoArrowTileManifest {
   return parseGeoArrowManifest({
@@ -157,5 +190,46 @@ describe('arrowRowToIdentifyProps', () => {
       name: 'a-0',
       geometry: '[100, 100.5]',
     });
+  });
+});
+
+describe('sampleGeoArrowProperties', () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  it('samples non-geometry fields from the fixture file', async () => {
+    global.fetch = mockRangeFetch(FIXTURE) as unknown as typeof fetch;
+    const file = await GeoArrowRangeFile.open('http://test/local.arrow');
+    const props = await sampleGeoArrowProperties(file, {
+      geometryField: 'geometry',
+    });
+
+    expect(Object.keys(props)).toEqual(['name']);
+    expect(props.geometry).toBeUndefined();
+    expect(props.name.has('a-0')).toBe(true);
+    expect(props.name.has('b-0')).toBe(true);
+    expect(props.name.has('c-0')).toBe(true);
+  });
+});
+
+describe('sampleRowsFromBatches', () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  it('collects plain row objects up to the cap', async () => {
+    global.fetch = mockRangeFetch(FIXTURE) as unknown as typeof fetch;
+    const file = await GeoArrowRangeFile.open('http://test/local.arrow');
+    const batch = await file.readBatch(0, new AbortController().signal);
+    const rows = sampleRowsFromBatches([batch], 2);
+
+    expect(rows).toHaveLength(2);
+    expect(rows[0].name).toBe('a-0');
+    expect(rows[1].name).toBe('a-1');
   });
 });

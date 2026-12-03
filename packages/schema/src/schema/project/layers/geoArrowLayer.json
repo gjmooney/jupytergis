@@ -34,6 +34,21 @@
       "minItems": 3,
       "maxItems": 4,
       "default": [0, 122, 255, 255]
+    },
+    "symbologyState": {
+      "type": "object",
+      "description": "Grammar symbology. Source of truth for fill, stroke, line width, point radius, and elevation. Deck.gl accessors are derived at render time.",
+      "additionalProperties": false,
+      "required": ["layers"],
+      "properties": {
+        "layers": {
+          "type": "array",
+          "description": "Grammar rendering layers. Each layer is an independent rendering pipeline with optional preprocess transforms and encoding rules.",
+          "items": {
+            "$ref": "project/symbology.json#/definitions/IGrammarLayer"
+          }
+        }
+      }
     }
   }
 }

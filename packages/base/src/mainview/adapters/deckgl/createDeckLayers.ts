@@ -18,7 +18,13 @@ import type { DataType, RecordBatch } from 'apache-arrow';
 import { errorMessage } from '@/src/tools';
 
 import {
+  GEOARROW_PROPERTY_SAMPLE_ROWS,
+  sampleRowsFromBatches,
+} from './geoArrowTiles';
+import {
   grammarToDeckAccessors,
+  type DeckColor,
+  type DeckColorAccessor,
   type DeckNumberAccessor,
 } from './grammarToDeckAccessors';
 
@@ -351,6 +357,48 @@ function isInterleavedFixedSizeList2(type: DataType): boolean {
 }
 
 /**
+ * Wrap a grammar (feature) => value accessor for GeoArrowScatterplotLayer,
+ * which calls accessors with `{ index, data: { data: RecordBatch } }`.
+ */
+export function wrapArrowColorAccessor(
+  accessor: DeckColorAccessor,
+): DeckColor | ((objectInfo: { index: number; data: { data: RecordBatch } }) => DeckColor) {
+  if (typeof accessor !== 'function') {
+    return accessor;
+  }
+
+  return (objectInfo) => {
+    const batch = objectInfo.data.data;
+    const row = batch.get(objectInfo.index);
+
+    return accessor(row);
+  };
+}
+
+export function wrapArrowNumberAccessor(
+  accessor: DeckNumberAccessor,
+): number | ((objectInfo: { index: number; data: { data: RecordBatch } }) => number) {
+  if (typeof accessor !== 'function') {
+    return accessor;
+  }
+
+  return (objectInfo) => {
+    const batch = objectInfo.data.data;
+    const row = batch.get(objectInfo.index);
+
+    return accessor(row);
+  };
+}
+
+function normalizeDeckColor(
+  color: number[] | undefined,
+): DeckColor {
+  const [r = 0, g = 122, b = 255, a = 255] = color ?? [];
+
+  return [r, g, b, a];
+}
+
+/**
  * Points via GeoArrowScatterplotLayer — one layer per resident tile batch.
  */
 export function createGeoArrowLayers(
@@ -373,13 +421,24 @@ export function createGeoArrowLayers(
   const geomField =
     sourceParams?.geometryField?.trim() || DEFAULT_GEOARROW_GEOMETRY_FIELD;
   const opacity = parameters?.opacity ?? 1;
-  const radius = parameters?.radius ?? 5;
-  const fillColor = (parameters?.fillColor ?? [0, 122, 255, 255]) as [
-    number,
-    number,
-    number,
-    number,
-  ];
+  const fallbackRadius = parameters?.radius ?? 5;
+  const fallbackFill = normalizeDeckColor(parameters?.fillColor);
+
+  const sample = sampleRowsFromBatches(
+    batches.values(),
+    GEOARROW_PROPERTY_SAMPLE_ROWS,
+  );
+  const style = grammarToDeckAccessors(parameters?.symbologyState, sample);
+  const symbologyKey = JSON.stringify(parameters?.symbologyState ?? null);
+
+  const getFillColor =
+    style.getFillColor !== null
+      ? wrapArrowColorAccessor(style.getFillColor)
+      : fallbackFill;
+  const getRadius =
+    style.getPointRadius !== null
+      ? wrapArrowNumberAccessor(style.getPointRadius)
+      : fallbackRadius;
 
   const created: unknown[] = [];
 
@@ -420,12 +479,16 @@ export function createGeoArrowLayers(
         id: `${id}-geoarrow-scatterplot-${tileId.replace(/\//g, '_')}`,
         data: batch,
         getPosition: vector.data[0],
-        getRadius: radius,
-        getFillColor: fillColor,
+        getRadius,
+        getFillColor,
         radiusUnits: 'pixels',
         opacity,
         visible: layer.visible,
         pickable: true,
+        updateTriggers: {
+          getFillColor: symbologyKey,
+          getRadius: symbologyKey,
+        },
       }),
     );
   }

@@ -108,6 +108,7 @@ export const SymbologyDialog: React.FC<ISymbologyDialogProps> = ({
       case 'VectorTileLayer':
       case 'GeoJsonLayer':
       case 'PolygonLayer':
+      case 'GeoArrowLayer':
       case 'GeoTiffLayer':
       case 'GeoZarrLayer':
       case 'OpenEOTileLayer':

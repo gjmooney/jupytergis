@@ -2,11 +2,15 @@
 
 import {
   GeoJSONFeature1,
+  IGeoArrowSource,
   IJupyterGISModel,
   SourceType,
 } from '@jupytergis/schema';
+import { PathExt } from '@jupyterlab/coreutils';
 import { useEffect, useState } from 'react';
 
+import { GeoArrowRangeFile } from '@/src/mainview/adapters/deckgl/geoArrowRangeFile';
+import { sampleGeoArrowProperties } from '@/src/mainview/adapters/deckgl/geoArrowTiles';
 import { loadFile } from '@/src/tools';
 
 interface IUseGetPropertiesProps {
@@ -133,6 +137,40 @@ function getVectorTileProperties({
   return result;
 }
 
+async function getGeoArrowProperties({
+  source,
+  model,
+}: {
+  source: { parameters?: IGeoArrowSource };
+  model: IJupyterGISModel;
+}): Promise<Record<string, Set<any>>> {
+  const path = source.parameters?.path?.trim();
+  if (!path) {
+    throw new Error('GeoArrow source has no path');
+  }
+
+  if (path.startsWith('http://') || path.startsWith('https://')) {
+    throw new Error(
+      'GeoArrow source must be a local Contents path to a .arrow file',
+    );
+  }
+
+  if (!model.contentsManager || !model.filePath) {
+    throw new Error('ContentsManager or filePath is not initialized.');
+  }
+
+  const absolutePath = PathExt.resolve(
+    PathExt.dirname(model.filePath),
+    path,
+  );
+  const url = await model.contentsManager.getDownloadUrl(absolutePath);
+  const file = await GeoArrowRangeFile.open(url);
+
+  return sampleGeoArrowProperties(file, {
+    geometryField: source.parameters?.geometryField,
+  });
+}
+
 export const useGetProperties = ({
   layerId,
   model,
@@ -170,6 +208,11 @@ export const useGetProperties = ({
       } else if (sourceType === 'VectorTileSource') {
         const sourceId = layer?.parameters?.source;
         result = getVectorTileProperties({ model, sourceId });
+      } else if (sourceType === 'GeoArrowSource') {
+        result = await getGeoArrowProperties({
+          source: source as { parameters?: IGeoArrowSource },
+          model,
+        });
       } else {
         throw new Error(`Unsupported source type: ${sourceType}`);
       }
