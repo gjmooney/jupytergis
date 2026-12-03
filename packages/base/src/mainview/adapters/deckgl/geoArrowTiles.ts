@@ -185,3 +185,95 @@ export function selectGeoArrowTiles(
 
   return selected;
 }
+
+/**
+ * Flatten an Arrow StructRow (or plain object) into identify-panel props.
+ * Geometry FixedSizeList[2] / [lng, lat] arrays become a "[lng, lat]" string so
+ * FeatureAttributeList can render them.
+ */
+export function arrowRowToIdentifyProps(
+  row: unknown,
+): Record<string, string | number | boolean | null> {
+  const props: Record<string, string | number | boolean | null> = {};
+  if (row === null || row === undefined) {
+    return props;
+  }
+
+  const entries =
+    typeof row === 'object' &&
+    row !== null &&
+    typeof (row as { toJSON?: () => unknown }).toJSON === 'function'
+      ? Object.entries(
+          (row as { toJSON: () => Record<string, unknown> }).toJSON() ?? {},
+        )
+      : Object.entries(row as Record<string, unknown>);
+
+  for (const [key, value] of entries) {
+    props[key] = coerceIdentifyValue(value);
+  }
+
+  return props;
+}
+
+function coerceIdentifyValue(
+  value: unknown,
+): string | number | boolean | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+
+  if (
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean'
+  ) {
+    return value;
+  }
+
+  // Interleaved point: FixedSizeList[2] / number[] / TypedArray-like
+  const point = asLngLat(value);
+  if (point) {
+    return `[${point[0]}, ${point[1]}]`;
+  }
+
+  if (typeof value === 'bigint') {
+    return Number(value);
+  }
+
+  if (typeof value === 'object') {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+
+  return String(value);
+}
+
+function asLngLat(value: unknown): [number, number] | undefined {
+  if (Array.isArray(value) && value.length >= 2) {
+    const lng = Number(value[0]);
+    const lat = Number(value[1]);
+    if (Number.isFinite(lng) && Number.isFinite(lat)) {
+      return [lng, lat];
+    }
+  }
+
+  if (
+    value &&
+    typeof value === 'object' &&
+    'length' in value &&
+    typeof (value as { length: unknown }).length === 'number' &&
+    (value as { length: number }).length >= 2 &&
+    typeof (value as { [i: number]: unknown })[0] === 'number'
+  ) {
+    const lng = Number((value as { [i: number]: number })[0]);
+    const lat = Number((value as { [i: number]: number })[1]);
+    if (Number.isFinite(lng) && Number.isFinite(lat)) {
+      return [lng, lat];
+    }
+  }
+
+  return undefined;
+}

@@ -213,6 +213,45 @@ export class DeckOverlayHost {
     this._overlay.setProps({ layers: layers as any });
   }
 
+  /**
+   * Pick the top deck object under the screen point.
+   * When `layerIdPrefix` is set, only accept hits whose deck layer id starts
+   * with that prefix (e.g. `${documentLayerId}-`).
+   */
+  pickObject(
+    x: number,
+    y: number,
+    radius = 5,
+    layerIdPrefix?: string,
+  ): {
+    object: unknown;
+    coordinate?: number[] | null;
+    layerId?: string;
+  } | null {
+    if (!this._overlay) {
+      return null;
+    }
+
+    const info = this._overlay.pickObject({ x, y, radius });
+    if (!info || info.object === undefined || info.object === null) {
+      return null;
+    }
+
+    const deckLayerId = info.layer?.id;
+    if (
+      layerIdPrefix &&
+      !(typeof deckLayerId === 'string' && deckLayerId.startsWith(layerIdPrefix))
+    ) {
+      return null;
+    }
+
+    return {
+      object: info.object,
+      coordinate: info.coordinate ?? null,
+      layerId: deckLayerId,
+    };
+  }
+
   private async _loadJsonPayload(
     id: string,
     source: IJGISSource,

@@ -822,6 +822,7 @@ export function addCommands(
         'GeoTiffLayer',
         'GeoZarrLayer',
         'VectorTileLayer',
+        'GeoArrowLayer',
       ].includes(selectedLayer.type);
 
       if (current.model.currentMode === 'identifying' && !canIdentify) {
@@ -846,6 +847,7 @@ export function addCommands(
         'GeoTiffLayer',
         'GeoZarrLayer',
         'VectorTileLayer',
+        'GeoArrowLayer',
       ].includes(selectedLayer.type);
     },
 

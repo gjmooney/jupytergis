@@ -1,4 +1,5 @@
 import {
+  arrowRowToIdentifyProps,
   bboxesIntersect,
   parseGeoArrowManifest,
   selectGeoArrowTiles,
@@ -122,5 +123,39 @@ describe('selectGeoArrowTiles', () => {
       1,
     );
     expect(selected.map((t) => `${t.z}/${t.x}/${t.y}`)).toEqual(['1/0/0']);
+  });
+});
+
+describe('arrowRowToIdentifyProps', () => {
+  it('keeps scalars and serializes geometry as [lng, lat]', () => {
+    expect(
+      arrowRowToIdentifyProps({
+        name: 'building-1',
+        height: 12,
+        active: true,
+        geometry: [-122.4, 37.8],
+        missing: null,
+      }),
+    ).toEqual({
+      name: 'building-1',
+      height: 12,
+      active: true,
+      geometry: '[-122.4, 37.8]',
+      missing: null,
+    });
+  });
+
+  it('uses toJSON when present (StructRow-like)', () => {
+    const row = {
+      toJSON: () => ({
+        name: 'a-0',
+        geometry: [100, 100.5],
+      }),
+    };
+
+    expect(arrowRowToIdentifyProps(row)).toEqual({
+      name: 'a-0',
+      geometry: '[100, 100.5]',
+    });
   });
 });

@@ -90,6 +90,7 @@ import {
   JSON_RECORD_SOURCES,
 } from '../deckgl/createDeckLayers';
 import { DeckOverlayHost } from '../deckgl/deckOverlayHost';
+import { arrowRowToIdentifyProps } from '../deckgl/geoArrowTiles';
 import {
   compileCogColorExpression,
   compileCogColorFunction,
@@ -1199,6 +1200,9 @@ export class MapLibreAdapter implements IMapAdapter {
       case 'GeoTiffLayer':
         await this._identifyGeoTiffValues(layerId, event);
         break;
+      case 'GeoArrowLayer':
+        this._identifyGeoArrowFeatures(layerId, event);
+        break;
     }
   }
 
@@ -1334,6 +1338,60 @@ export class MapLibreAdapter implements IMapAdapter {
         properties: {},
       },
     ]);
+  }
+
+  private _identifyGeoArrowFeatures(
+    layerId: string,
+    event: IMapClickEvent,
+  ): void {
+    if (!this._deckOverlay) {
+      this._publishIdentified([]);
+      this._highlight?.clear();
+      return;
+    }
+
+    const { x, y } = event.point;
+    const hit = this._deckOverlay.pickObject(
+      x,
+      y,
+      IDENTIFY_HIT_TOLERANCE,
+      `${layerId}-`,
+    );
+
+    if (!hit) {
+      this._publishIdentified([]);
+      this._highlight?.clear();
+      return;
+    }
+
+    const props = arrowRowToIdentifyProps(hit.object);
+    this._publishIdentified([
+      {
+        feature: props,
+        floaterOpen: this._model.isStoryPresentationActive(),
+      },
+    ]);
+
+    const coordinate = hit.coordinate;
+    if (
+      Array.isArray(coordinate) &&
+      coordinate.length >= 2 &&
+      Number.isFinite(coordinate[0]) &&
+      Number.isFinite(coordinate[1])
+    ) {
+      this._getHighlight().set([
+        {
+          type: 'Feature',
+          geometry: {
+            type: 'Point',
+            coordinates: [coordinate[0], coordinate[1]],
+          },
+          properties: {},
+        },
+      ]);
+    } else {
+      this._highlight?.clear();
+    }
   }
 
   private _publishIdentified(entries: IIdentifiedFeatureEntry[]): void {

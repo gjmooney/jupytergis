@@ -425,7 +425,7 @@ export function createGeoArrowLayers(
         radiusUnits: 'pixels',
         opacity,
         visible: layer.visible,
-        pickable: false,
+        pickable: true,
       }),
     );
   }
