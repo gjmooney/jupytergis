@@ -88,6 +88,70 @@ describe('parseGeoArrowManifest', () => {
     expect(parsed.roots).toEqual(['1/0/0']);
     expect(parsed.tiles['2/0/0'].leaf).toBe(true);
     expect(parsed.tiles['2/0/0'].batch).toBe(1);
+    expect(parsed.geometryType).toBe('point');
+  });
+
+  it('defaults geometryType to point when omitted', () => {
+    const parsed = parseGeoArrowManifest({
+      version: 1,
+      roots: ['0/0/0'],
+      tiles: {
+        '0/0/0': {
+          z: 0,
+          x: 0,
+          y: 0,
+          batch: 0,
+          bbox: [-180, -85, 180, 85],
+          count: 1,
+          leaf: true,
+          children: [],
+        },
+      },
+    });
+    expect(parsed.geometryType).toBe('point');
+  });
+
+  it('accepts geometryType multipolygon', () => {
+    const parsed = parseGeoArrowManifest({
+      version: 1,
+      geometryType: 'multipolygon',
+      roots: ['0/0/0'],
+      tiles: {
+        '0/0/0': {
+          z: 0,
+          x: 0,
+          y: 0,
+          batch: 0,
+          bbox: [-180, -85, 180, 85],
+          count: 1,
+          leaf: true,
+          children: [],
+        },
+      },
+    });
+    expect(parsed.geometryType).toBe('multipolygon');
+  });
+
+  it('rejects an invalid geometryType', () => {
+    expect(() =>
+      parseGeoArrowManifest({
+        version: 1,
+        geometryType: 'linestring',
+        roots: ['0/0/0'],
+        tiles: {
+          '0/0/0': {
+            z: 0,
+            x: 0,
+            y: 0,
+            batch: 0,
+            bbox: [-180, -85, 180, 85],
+            count: 1,
+            leaf: true,
+            children: [],
+          },
+        },
+      }),
+    ).toThrow(/geometryType/);
   });
 
   it('rejects missing roots', () => {

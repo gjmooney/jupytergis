@@ -30,11 +30,15 @@ export interface IGeoArrowTileEntry {
   children: string[];
 }
 
+export type GeoArrowTileGeometryType = 'point' | 'multipolygon';
+
 export interface IGeoArrowTileManifest {
   version: number;
   grid: string;
   crs: string;
   geometryField: string;
+  /** Output geometry kind; omitted/legacy manifests default to point. */
+  geometryType?: GeoArrowTileGeometryType;
   maxPointsPerTile: number;
   roots: string[];
   tiles: Record<string, IGeoArrowTileEntry>;
@@ -127,16 +131,33 @@ export function parseGeoArrowManifest(value: unknown): IGeoArrowTileManifest {
     }
   }
 
+  const geometryType = parseGeometryType(raw.geometryType);
+
   return {
     version: asNumber(raw.version ?? 1, 'version'),
     grid: typeof raw.grid === 'string' ? raw.grid : 'xyz',
     crs: typeof raw.crs === 'string' ? raw.crs : 'EPSG:4326',
     geometryField:
       typeof raw.geometryField === 'string' ? raw.geometryField : 'geometry',
+    geometryType,
     maxPointsPerTile: asNumber(raw.maxPointsPerTile ?? 65536, 'maxPointsPerTile'),
     roots,
     tiles,
   };
+}
+
+function parseGeometryType(value: unknown): GeoArrowTileGeometryType {
+  if (value === undefined || value === null) {
+    return 'point';
+  }
+
+  if (value === 'point' || value === 'multipolygon') {
+    return value;
+  }
+
+  throw new Error(
+    `Invalid GeoArrow manifest geometryType (expected "point" or "multipolygon")`,
+  );
 }
 
 export function bboxesIntersect(a: BBox, b: BBox): boolean {

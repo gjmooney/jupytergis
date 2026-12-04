@@ -3,7 +3,10 @@ import {
   PolygonLayer,
   type GeoJsonLayerProps,
 } from '@deck.gl/layers';
-import { GeoArrowScatterplotLayer } from '@geoarrow/deck.gl-geoarrow';
+import {
+  GeoArrowPolygonLayer,
+  GeoArrowScatterplotLayer,
+} from '@geoarrow/deck.gl-geoarrow';
 import type {
   IGeoArrowLayer,
   IGeoArrowSource,
@@ -42,6 +45,11 @@ export const DECK_OVERLAY_LAYER_TYPES = new Set([
 const GEOARROW_POINT_EXTENSIONS = new Set([
   'geoarrow.point',
   'geoarrow.multipoint',
+]);
+
+const GEOARROW_POLYGON_EXTENSIONS = new Set([
+  'geoarrow.polygon',
+  'geoarrow.multipolygon',
 ]);
 
 type LngLat = [longitude: number, latitude: number];
@@ -399,7 +407,8 @@ function normalizeDeckColor(
 }
 
 /**
- * Points via GeoArrowScatterplotLayer — one layer per resident tile batch.
+ * GeoArrow points (scatterplot) or polygons (polygon layer) — one layer per
+ * resident tile batch. Geometry kind is taken from the column extension name.
  */
 export function createGeoArrowLayers(
   id: string,
@@ -439,6 +448,10 @@ export function createGeoArrowLayers(
     style.getPointRadius !== null
       ? wrapArrowNumberAccessor(style.getPointRadius)
       : fallbackRadius;
+  const getLineColor =
+    style.getLineColor !== null
+      ? wrapArrowColorAccessor(style.getLineColor)
+      : undefined;
 
   const created: unknown[] = [];
 
@@ -453,44 +466,69 @@ export function createGeoArrowLayers(
     }
 
     const extension = geoArrowExtensionName(field);
-    if (!extension || !GEOARROW_POINT_EXTENSIONS.has(extension)) {
-      ctx.log(
-        'error',
-        `geoarrow layer "${layer.name ?? id}" only supports point/multipoint geometry (got "${extension ?? 'none'}" on "${geomField}").`,
-      );
-      return [];
-    }
-
-    if (!isInterleavedFixedSizeList2(field.type)) {
-      ctx.log(
-        'error',
-        `geoarrow layer "${layer.name ?? id}" requires interleaved FixedSizeList[2] geometry (struct {x,y} is not supported).`,
-      );
-      return [];
-    }
-
     const vector = batch.getChild(geomField);
     if (!vector) {
       continue;
     }
 
-    created.push(
-      new GeoArrowScatterplotLayer({
-        id: `${id}-geoarrow-scatterplot-${tileId.replace(/\//g, '_')}`,
-        data: batch,
-        getPosition: vector.data[0],
-        getRadius,
-        getFillColor,
-        radiusUnits: 'pixels',
-        opacity,
-        visible: layer.visible,
-        pickable: true,
-        updateTriggers: {
-          getFillColor: symbologyKey,
-          getRadius: symbologyKey,
-        },
-      }),
+    const tileKey = tileId.replace(/\//g, '_');
+
+    if (extension && GEOARROW_POINT_EXTENSIONS.has(extension)) {
+      if (!isInterleavedFixedSizeList2(field.type)) {
+        ctx.log(
+          'error',
+          `geoarrow layer "${layer.name ?? id}" requires interleaved FixedSizeList[2] geometry (struct {x,y} is not supported).`,
+        );
+        return [];
+      }
+
+      created.push(
+        new GeoArrowScatterplotLayer({
+          id: `${id}-geoarrow-scatterplot-${tileKey}`,
+          data: batch,
+          getPosition: vector.data[0],
+          getRadius,
+          getFillColor,
+          radiusUnits: 'pixels',
+          opacity,
+          visible: layer.visible,
+          pickable: true,
+          updateTriggers: {
+            getFillColor: symbologyKey,
+            getRadius: symbologyKey,
+          },
+        }),
+      );
+      continue;
+    }
+
+    if (extension && GEOARROW_POLYGON_EXTENSIONS.has(extension)) {
+      created.push(
+        new GeoArrowPolygonLayer({
+          id: `${id}-geoarrow-polygon-${tileKey}`,
+          data: batch,
+          getPolygon: vector.data[0],
+          getFillColor,
+          ...(getLineColor !== undefined ? { getLineColor } : {}),
+          filled: true,
+          stroked: true,
+          opacity,
+          visible: layer.visible,
+          pickable: true,
+          updateTriggers: {
+            getFillColor: symbologyKey,
+            getLineColor: symbologyKey,
+          },
+        }),
+      );
+      continue;
+    }
+
+    ctx.log(
+      'error',
+      `geoarrow layer "${layer.name ?? id}" supports point/multipoint or polygon/multipolygon (got "${extension ?? 'none'}" on "${geomField}").`,
     );
+    return [];
   }
 
   return created;

@@ -21,6 +21,12 @@ jest.mock(
         this.props = props;
       }
     },
+    GeoArrowPolygonLayer: class {
+      props: unknown;
+      constructor(props: unknown) {
+        this.props = props;
+      }
+    },
   }),
   { virtual: true },
 );
@@ -278,6 +284,69 @@ describe('createGeoArrowLayers', () => {
     expect(layers).toHaveLength(1);
     // constant_rgba alpha is 0–1 in grammar; deck accessors use 0–255.
     expect(layers[0].props.getFillColor).toEqual([10, 20, 30, 255]);
+  });
+
+  it('builds a GeoArrowPolygonLayer for multipolygon batches', () => {
+    const polygonData = { kind: 'multipolygon-data' };
+    const batch = {
+      schema: {
+        fields: [
+          {
+            name: 'geometry',
+            type: {},
+            metadata: new Map([
+              ['ARROW:extension:name', 'geoarrow.multipolygon'],
+            ]),
+          },
+          { name: 'name', type: {} },
+        ],
+      },
+      numRows: 1,
+      getChild: (name: string) =>
+        name === 'geometry' ? { data: [polygonData] } : null,
+      get: () => ({ name: 'poly-0' }),
+    };
+
+    const layer = {
+      name: 'Polygons',
+      type: 'GeoArrowLayer',
+      visible: true,
+      parameters: {
+        source: 'arrow',
+        fillColor: [5, 6, 7, 8],
+      },
+    };
+    const ctx: IDeckLayerBuildContext = {
+      jsonRecords: new Map(),
+      geoJsonData: new Map(),
+      arrowTiles: new Map([['arrow', new Map([['1/0/0', batch as never]])]]),
+      getSource: () =>
+        ({
+          type: 'GeoArrowSource',
+          parameters: { path: 'polys.arrow', geometryField: 'geometry' },
+        }) as unknown as IJGISSource,
+      getter: (expression) => compileGetter(expression),
+      log: () => undefined,
+    };
+
+    const layers = createGeoArrowLayers('layer', layer as never, ctx) as Array<{
+      props: {
+        id: string;
+        getPolygon: unknown;
+        getFillColor: DeckColor;
+        pickable: boolean;
+        filled: boolean;
+        stroked: boolean;
+      };
+    }>;
+
+    expect(layers).toHaveLength(1);
+    expect(layers[0].props.id).toContain('geoarrow-polygon');
+    expect(layers[0].props.getPolygon).toBe(polygonData);
+    expect(layers[0].props.getFillColor).toEqual([5, 6, 7, 8]);
+    expect(layers[0].props.pickable).toBe(true);
+    expect(layers[0].props.filled).toBe(true);
+    expect(layers[0].props.stroked).toBe(true);
   });
 });
 

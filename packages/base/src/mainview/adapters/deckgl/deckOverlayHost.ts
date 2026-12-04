@@ -222,7 +222,7 @@ export class DeckOverlayHost {
     x: number,
     y: number,
     radius = 5,
-    layerIdPrefix?: string,
+    layerIdPrefix?: string,//s
   ): {
     object: unknown;
     coordinate?: number[] | null;
