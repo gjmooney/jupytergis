@@ -34,6 +34,25 @@ import pyarrow as pa
 import pyarrow.feather as feather
 import pyarrow.ipc as ipc
 
+# --- Constants ---------------------------------------------------------------
+#
+# Hard limits and schema tags used everywhere below.
+#
+# MERCATOR_MAX_LAT  — Web Mercator is undefined past ~±85.05°; we clamp so
+#                     tile math never hits NaN/Inf from the projection.
+# GEOARROW_*        — Arrow extension type names written on geometry fields.
+#                     The viewer branches scatterplot vs polygon layer on these.
+# POINT_TYPE        — interleaved FixedSizeList[2]<float64> (lon, lat).
+# MANIFEST_KEY      — schema metadata key holding the JSON tile index.
+# MAX_ZOOM_POINTS   — Morton keys are quantized at this zoom; also the deepest
+#                     leaf zoom for the point tree (searchsorted uses 2 bits
+#                     per level relative to this depth).
+# MAX_ZOOM_POLYGONS — default deepest zoom for polygons. Without a stop,
+#                     large polys that intersect every child never shrink and
+#                     the tree explodes. At max zoom we write all intersecting
+#                     features even if over the cap (and warn).
+# QUANTIZE_CHUNK    — process lon/lat → Morton in chunks to bound peak RAM.
+
 MERCATOR_MAX_LAT = 85.05112878
 GEOARROW_POINT = b"geoarrow.point"
 GEOARROW_MULTIPOINT = b"geoarrow.multipoint"
@@ -41,18 +60,25 @@ GEOARROW_POLYGON = b"geoarrow.polygon"
 GEOARROW_MULTIPOLYGON = b"geoarrow.multipolygon"
 POINT_TYPE = pa.list_(pa.field("xy", pa.float64()), 2)
 MANIFEST_KEY = b"jupytergis:quadtiles"
-# Points are quantized to tile coordinates at this zoom; default deepest zoom.
 MAX_ZOOM_POINTS = 24
 MAX_ZOOM_POLYGONS = 14
 QUANTIZE_CHUNK = 4_000_000
 
 
+# --- Tile math ---------------------------------------------------------------
+#
+# Standard Web Mercator XYZ helpers shared by both tiling paths.
+# Tile ids are "z/x/y" strings; bboxes are [west, south, east, north] in EPSG:4326.
+
+
 def tile_bbox(z: int, x: int, y: int) -> list[float]:
+    """Lon/lat bounds of one XYZ tile. Used for the manifest and polygon intersects."""
     n = 1 << z
     west = x / n * 360.0 - 180.0
     east = (x + 1) / n * 360.0 - 180.0
 
     def y_to_lat(ty: float) -> float:
+        # Inverse Web Mercator: tile row → latitude.
         n_pi = math.pi - 2.0 * math.pi * ty / n
 
         return math.degrees(math.atan(math.sinh(n_pi)))
@@ -64,6 +90,7 @@ def tile_bbox(z: int, x: int, y: int) -> list[float]:
 
 
 def tile_id(z: int, x: int, y: int) -> str:
+    """Canonical tile key used in the manifest and as MapLibre-style XYZ ids."""
     return f"{z}/{x}/{y}"
 
 
@@ -72,6 +99,7 @@ def clamp_lat(lat: float) -> float:
 
 
 def lonlat_to_tile(lon: float, lat: float, z: int) -> tuple[int, int]:
+    """Project a WGS84 point into the integer XYZ tile containing it at zoom z."""
     lat = clamp_lat(lat)
     n = 1 << z
     x = int((lon + 180.0) / 360.0 * n)
@@ -81,7 +109,15 @@ def lonlat_to_tile(lon: float, lat: float, z: int) -> tuple[int, int]:
     return max(0, min(n - 1, x)), max(0, min(n - 1, y))
 
 
+# --- I/O + Arrow helpers -----------------------------------------------------
+#
+# Input may be Feather, Arrow IPC file, or IPC stream. Geometry columns often
+# arrive as ExtensionArrays; we always peel to storage before reading coords
+# so FixedSizeList / List / Struct logic stays simple.
+
+
 def read_table(path: Path) -> pa.Table:
+    """Load a table, trying Feather then IPC file then IPC stream."""
     try:
         return feather.read_table(path)
     except Exception:
@@ -94,6 +130,7 @@ def read_table(path: Path) -> pa.Table:
 
 
 def combine_array(column: pa.ChunkedArray | pa.Array) -> pa.Array:
+    """Collapse a ChunkedArray into a single Array (no-op if already one)."""
     if isinstance(column, pa.ChunkedArray):
         if column.num_chunks == 1:
             return column.chunk(0)
@@ -107,6 +144,7 @@ def combine_array(column: pa.ChunkedArray | pa.Array) -> pa.Array:
 
 
 def storage_array(column: pa.ChunkedArray | pa.Array) -> pa.Array:
+    """combine_array, then unwrap GeoArrow ExtensionArray → underlying storage."""
     combined = combine_array(column)
     if isinstance(combined, pa.ExtensionArray):
         return combined.storage
@@ -114,7 +152,18 @@ def storage_array(column: pa.ChunkedArray | pa.Array) -> pa.Array:
     return combined
 
 
+# --- Geometry detection ------------------------------------------------------
+#
+# Decide which tiling path to run. Prefer ARROW:extension:name on the field;
+# if missing (plain Arrow without GeoArrow metadata), infer from the storage
+# type:
+#   FixedSizeList[2] or struct {x,y}/{lon,lat}  → point
+#   List nesting depth 2 ending in xy           → polygon  (rings → points)
+#   List nesting depth 3 ending in xy           → multipolygon
+
+
 def geometry_field_index(table: pa.Table, name: str) -> int:
+    """Index of the geometry column: by --geometry-field name, else first GeoArrow geom."""
     names = table.schema.names
     if name in names:
         return names.index(name)
@@ -134,7 +183,7 @@ def geometry_field_index(table: pa.Table, name: str) -> int:
 
 
 def detect_geometry_kind(field: pa.Field, column: pa.ChunkedArray) -> str:
-    """Return 'point', 'polygon', or 'multipolygon'."""
+    """Return 'point', 'polygon', or 'multipolygon' (multipoint counts as point)."""
     meta = field.metadata or {}
     ext = meta.get(b"ARROW:extension:name", b"").decode()
     if ext in ("geoarrow.point", "geoarrow.multipoint"):
@@ -153,7 +202,7 @@ def detect_geometry_kind(field: pa.Field, column: pa.ChunkedArray) -> str:
         if {"x", "y"} <= names or {"lon", "lat"} <= names:
             return "point"
 
-    # Nesting depth of List types ending in FixedSizeList[2] / struct point.
+    # Count List/LargeList wrappers above the xy FixedSizeList.
     depth = 0
     cur = t
     while pa.types.is_list(cur) or pa.types.is_large_list(cur):
@@ -169,6 +218,14 @@ def detect_geometry_kind(field: pa.Field, column: pa.ChunkedArray) -> str:
         "unsupported geometry: expected point, polygon, or multipolygon "
         f"(extension={ext!r}, type={t})"
     )
+
+
+# --- Point encode / decode ---------------------------------------------------
+#
+# Points are handled as parallel lon/lat numpy arrays while planning, then
+# written back as interleaved FixedSizeList[2] with geoarrow.point metadata.
+# Struct {x,y} / {lon,lat} inputs are accepted; struct {x,y} is NOT written
+# (viewer requires interleaved).
 
 
 def extract_lonlat(column: pa.ChunkedArray) -> tuple[np.ndarray, np.ndarray]:
@@ -200,6 +257,7 @@ def extract_lonlat(column: pa.ChunkedArray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def make_point_array(lon: np.ndarray, lat: np.ndarray) -> pa.Array:
+    """Build interleaved FixedSizeList[2] storage from lon/lat arrays."""
     interleaved = np.empty(lon.size * 2, dtype=np.float64)
     interleaved[0::2] = lon
     interleaved[1::2] = lat
@@ -209,6 +267,7 @@ def make_point_array(lon: np.ndarray, lat: np.ndarray) -> pa.Array:
 
 
 def point_field(name: str) -> pa.Field:
+    """Output schema field for points (extension name on the Field, not the type)."""
     return pa.field(
         name,
         POINT_TYPE,
@@ -221,6 +280,7 @@ def point_field(name: str) -> pa.Field:
 
 
 def multipolygon_field(name: str, value_type: pa.DataType) -> pa.Field:
+    """Output schema field for polygons — always tagged geoarrow.multipolygon."""
     return pa.field(
         name,
         value_type,
@@ -232,7 +292,16 @@ def multipolygon_field(name: str, value_type: pa.DataType) -> pa.Field:
     )
 
 
+# --- Polygon helpers ---------------------------------------------------------
+#
+# Membership uses per-feature bounding boxes, not exact polygon clipping.
+# A feature is placed in every tile its bbox intersects (double-draw across
+# adjacent tiles is accepted). Geometry is normalized to multipolygon so
+# every batch shares one IPC schema (polygon rows become 1-element multipolys).
+
+
 def _is_xy(pt) -> bool:
+    """True if pt looks like [lon, lat] numbers (not a nested ring/poly)."""
     return (
         isinstance(pt, (list, tuple))
         and len(pt) >= 2
@@ -242,7 +311,12 @@ def _is_xy(pt) -> bool:
 
 
 def polygon_bboxes(column: pa.ChunkedArray) -> np.ndarray:
-    """Return (n, 4) west,south,east,north for each polygon/multipolygon row."""
+    """Return (n, 4) west,south,east,north for each polygon/multipolygon row.
+
+    Walks Python-converted coords. Distinguishes polygon vs multipolygon by
+    whether the first element's first child is an xy point (ring) or a ring
+    (polygon). Empty/null geoms get a degenerate [0,0,0,0] bbox.
+    """
     arr = storage_array(column)
     n = len(arr)
     out = np.empty((n, 4), dtype=np.float64)
@@ -298,7 +372,11 @@ def polygon_bboxes(column: pa.ChunkedArray) -> np.ndarray:
 
 
 def as_multipolygon_column(column: pa.ChunkedArray, kind: str) -> pa.Array:
-    """Return a multipolygon storage array (no extension wrapper)."""
+    """Return a multipolygon storage array (no extension wrapper).
+
+    multipolygon input is returned as-is. polygon input is wrapped with a
+    ListArray of offsets [0,1,2,...,n] so each row has exactly one polygon.
+    """
     arr = storage_array(column)
     if kind == "multipolygon":
         return arr
@@ -313,8 +391,27 @@ def as_multipolygon_column(column: pa.ChunkedArray, kind: str) -> pa.Array:
     return pa.ListArray.from_arrays(offsets, arr)
 
 
+# --- Point spatial index (Morton) --------------------------------------------
+#
+# Points are 0-dimensional, so each lands in exactly one leaf cell. We:
+#   1. Quantize every point to a z=24 XYZ tile and encode (x,y) as a Morton
+#      (Z-order) key — interleaved bits of x and y.
+#   2. Sort points by that key so spatially nearby points are contiguous.
+#   3. Plan a quadtree over the sorted array: each node is a [start, end)
+#      slice. Children are found with searchsorted on Morton prefixes (no
+#      need to re-test each point). Empty quads are omitted.
+#   4. Leaf when the slice has ≤ max_points rows, or z hits MAX_ZOOM_POINTS.
+# Parents keep the full slice for planning but write only a random subsample.
+#
+# Because points are partitioned (not duplicated), there is no double-draw.
+
+
 def spread_bits(values: np.ndarray) -> np.ndarray:
-    """Spread the low 32 bits of each value so they occupy the even bit positions."""
+    """Spread the low 32 bits of each value into the even bit positions.
+
+    Classic Morton helper: after spreading x and y, OR them as
+    spread(x) | (spread(y) << 1) to interleave.
+    """
     v = values.astype(np.uint64)
     for shift, mask in (
         (16, 0x0000FFFF0000FFFF),
@@ -329,7 +426,10 @@ def spread_bits(values: np.ndarray) -> np.ndarray:
 
 
 def morton_keys(lon: np.ndarray, lat: np.ndarray) -> np.ndarray:
-    """Morton key of each point's XYZ tile at MAX_ZOOM_POINTS."""
+    """Morton key of each point's XYZ tile at MAX_ZOOM_POINTS.
+
+    Chunked so large datasets don't allocate huge intermediate arrays at once.
+    """
     n = 1 << MAX_ZOOM_POINTS
     keys = np.empty(lon.size, dtype=np.uint64)
 
@@ -350,7 +450,7 @@ def morton_keys(lon: np.ndarray, lat: np.ndarray) -> np.ndarray:
 
 
 def decode_prefix(prefix: int, z: int) -> tuple[int, int]:
-    """Tile x/y from the top 2*z bits of a Morton key."""
+    """Recover tile x/y from the top 2*z bits of a Morton key (de-interleave)."""
     x = y = 0
     for bit in range(z):
         x |= ((prefix >> (2 * bit)) & 1) << bit
@@ -360,7 +460,11 @@ def decode_prefix(prefix: int, z: int) -> tuple[int, int]:
 
 
 def root_tile(sorted_keys: np.ndarray) -> tuple[int, int, int, int]:
-    """Deepest single tile containing every point: (z, x, y, key prefix)."""
+    """Deepest single tile containing every point: (z, x, y, key prefix).
+
+    Walk zoom down from MAX_ZOOM_POINTS until the first and last Morton keys
+    share the same 2*z-bit prefix — that prefix is the root cell.
+    """
     first = int(sorted_keys[0])
     last = int(sorted_keys[-1])
     z = MAX_ZOOM_POINTS
@@ -375,36 +479,16 @@ def root_tile(sorted_keys: np.ndarray) -> tuple[int, int, int, int]:
     return z, x, y, prefix
 
 
-def covering_tiles(z: int, west: float, south: float, east: float, north: float):
-    x0, y1 = lonlat_to_tile(west, south, z)
-    x1, y0 = lonlat_to_tile(east, north, z)
-    if x0 > x1:
-        x0, x1 = x1, x0
-    if y0 > y1:
-        y0, y1 = y1, y0
-
-    return [(z, x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)]
-
-
-def root_from_extent(west: float, south: float, east: float, north: float) -> tuple[int, int, int]:
-    """Deepest single XYZ tile covering the data extent."""
-    z = 0
-    tiles = covering_tiles(z, west, south, east, north)
-    while z < 22:
-        nxt = covering_tiles(z + 1, west, south, east, north)
-        if len(tiles) == 1 and len(nxt) == 1:
-            z += 1
-            tiles = nxt
-            continue
-        break
-
-    return tiles[0]
-
-
 def plan_point_tree(
     sorted_keys: np.ndarray, max_points: int
 ) -> tuple[str, dict[str, dict], list[tuple[int, int, bool]]]:
-    """Plan the point quadtree; runs are [start, end) slices of sorted order."""
+    """Plan the point quadtree; runs are [start, end) slices of sorted order.
+
+    Returns:
+      root_id — "z/x/y" of the root
+      tiles   — manifest entries keyed by tile id (batch index, bbox, children, …)
+      runs    — parallel list of (start, end, leaf); batch i ↔ runs[i]
+    """
     tiles: dict[str, dict] = {}
     runs: list[tuple[int, int, bool]] = []
 
@@ -416,8 +500,10 @@ def plan_point_tree(
             "z": z,
             "x": x,
             "y": y,
+            # Pre-order: batch index == position in `runs` / write order.
             "batch": len(runs),
             "bbox": tile_bbox(z, x, y),
+            # Parents advertise the subsample size the writer will emit.
             "count": size if leaf else min(max_points, size),
             "leaf": leaf,
             "children": [],
@@ -427,6 +513,9 @@ def plan_point_tree(
         if leaf:
             return tid
 
+        # Split the Morton-sorted slice into up to four child ranges.
+        # Child quad q has prefix (parent_prefix << 2) | q; searchsorted finds
+        # the cut points against the three interior boundaries.
         shift = 2 * (MAX_ZOOM_POINTS - z - 1)
         child_prefix = prefix << 2
         inner = np.array(
@@ -440,6 +529,7 @@ def plan_point_tree(
             if child_start == child_end:
                 continue
 
+            # Quad bit layout matches XYZ child indexing: x bit in LSB, y in next.
             entry["children"].append(
                 build(
                     z + 1,
@@ -459,8 +549,56 @@ def plan_point_tree(
     return root_id, tiles, runs
 
 
+# --- Polygon spatial index (bbox-intersects) ---------------------------------
+#
+# Polygons can span many tiles, so membership is "bbox intersects tile"
+# rather than Morton partition. That means the same feature id can appear in
+# multiple sibling leaves (double-draw). Algorithm:
+#   1. Compute per-feature bboxes and the data extent.
+#   2. Root = deepest single XYZ tile covering that extent.
+#   3. Recurse: filter parent ids to those intersecting each child tile bbox.
+#   4. Leaf when n ≤ max_features OR z ≥ max_zoom. At max_zoom, keep all ids
+#      even if over the cap (large features never drop out of children).
+#   5. Parents store the full intersecting id list for later unique-id subsample.
+# No Morton / contiguous runs — each run is an explicit id array.
+
+
+def covering_tiles(z: int, west: float, south: float, east: float, north: float):
+    """All XYZ tiles at zoom z that intersect the lon/lat rectangle."""
+    x0, y1 = lonlat_to_tile(west, south, z)
+    x1, y0 = lonlat_to_tile(east, north, z)
+    if x0 > x1:
+        x0, x1 = x1, x0
+    if y0 > y1:
+        y0, y1 = y1, y0
+
+    return [(z, x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)]
+
+
+def root_from_extent(west: float, south: float, east: float, north: float) -> tuple[int, int, int]:
+    """Deepest single XYZ tile covering the data extent.
+
+    Grow zoom while both z and z+1 still cover the extent with exactly one
+    tile; stop when going deeper would need multiple tiles.
+    """
+    z = 0
+    tiles = covering_tiles(z, west, south, east, north)
+    while z < 22:
+        nxt = covering_tiles(z + 1, west, south, east, north)
+        if len(tiles) == 1 and len(nxt) == 1:
+            z += 1
+            tiles = nxt
+            continue
+        break
+
+    return tiles[0]
+
+
 def ids_intersecting(ids: np.ndarray, bboxes: np.ndarray, bb: list[float]) -> np.ndarray:
-    """Filter feature ids whose bbox intersects tile bbox bb=[w,s,e,n]."""
+    """Filter feature ids whose bbox intersects tile bbox bb=[w,s,e,n].
+
+    Axis-aligned rectangle test: not disjoint in lon and not disjoint in lat.
+    """
     if ids.size == 0:
         return ids
 
@@ -493,6 +631,7 @@ def plan_polygon_tree(
     south = float(np.nanmin(bboxes[:, 1]))
     east = float(np.nanmax(bboxes[:, 2]))
     north = float(np.nanmax(bboxes[:, 3]))
+    # Degenerate extent (all points coincident) breaks covering_tiles; nudge.
     if west == east:
         west -= 1e-6
         east += 1e-6
@@ -520,6 +659,7 @@ def plan_polygon_tree(
             "children": [],
         }
         tiles[tid] = entry
+        # Parent runs keep the full intersecting set; writer will subsample.
         runs.append((ids, leaf))
 
         if leaf:
@@ -540,7 +680,8 @@ def plan_polygon_tree(
                 children.append(child)
 
         if not children:
-            # Degenerate split; treat as leaf with all ids.
+            # All four children empty despite parent having ids — treat as leaf.
+            # Can happen with degenerate bboxes sitting on a boundary.
             entry["leaf"] = True
             entry["count"] = int(ids.size)
             runs[-1] = (ids, True)
@@ -559,6 +700,14 @@ def plan_polygon_tree(
         raise SystemExit("no features intersect the root tile")
 
     return root_id, tiles, runs, warnings
+
+
+# --- Shared write helpers ----------------------------------------------------
+#
+# Attribute columns are copied into every tile batch alongside geometry.
+# Dictionary-encoded columns are cast to their value type so the IPC file
+# contains only record batches (no separate dictionary batches), which keeps
+# Range reads simple: one byte range → one batch.
 
 
 def attribute_columns(
@@ -586,6 +735,7 @@ def attribute_columns(
 
 
 def take_array(column: pa.ChunkedArray | pa.Array, indices: pa.Array) -> pa.Array:
+    """Gather rows by index and always return a single (non-chunked) Array."""
     taken = column.take(indices)
     if isinstance(taken, pa.ChunkedArray):
         if taken.num_chunks == 1:
@@ -599,6 +749,19 @@ def take_array(column: pa.ChunkedArray | pa.Array, indices: pa.Array) -> pa.Arra
     return taken
 
 
+# --- Writers -----------------------------------------------------------------
+#
+# Both writers:
+#   1. Plan the tree (tiles dict + runs list).
+#   2. Build one shared schema with the JSON manifest in schema metadata.
+#   3. Write one RecordBatch per run in pre-order so footer batch index ==
+#      manifest entry["batch"].
+#
+# Manifest fields the viewer uses:
+#   roots, tiles[id].{z,x,y,batch,bbox,count,leaf,children}, geometryType, …
+# Byte offsets are NOT in the manifest — the Arrow IPC footer provides them.
+
+
 def write_point_file(
     args: argparse.Namespace,
     table: pa.Table,
@@ -606,6 +769,7 @@ def write_point_file(
     geom_name: str,
     log,
 ) -> int:
+    """Morton-sort points, plan the tree, write leaf slices / parent subsamples."""
     lon, lat = extract_lonlat(table.column(geom_index))
     if lon.size == 0:
         raise SystemExit("no points in input")
@@ -649,8 +813,10 @@ def write_point_file(
     with pa.OSFile(str(args.out), "wb") as sink, ipc.new_file(sink, schema) as writer:
         for batch_index, (start, end, leaf) in enumerate(runs):
             if leaf:
+                # Every point in this cell, in Morton order.
                 rows = order[start:end]
             else:
+                # Overview: random subsample of the parent's contiguous run.
                 picks = rng.choice(end - start, size=args.max_points, replace=False)
                 picks.sort()
                 rows = order[start + picks]
@@ -685,6 +851,7 @@ def write_polygon_file(
     kind: str,
     log,
 ) -> int:
+    """Bbox-intersects tree; leaves write all ids; parents write unique-id subsample."""
     max_zoom = args.max_zoom if args.max_zoom is not None else MAX_ZOOM_POLYGONS
     log(f"computing bboxes for {table.num_rows:,} {kind} features…")
     bboxes = polygon_bboxes(table.column(geom_index))
@@ -697,6 +864,7 @@ def write_polygon_file(
     for message in warnings:
         log(f"warning: {message}")
 
+    # One storage type for the whole file (polygon → multipolygon if needed).
     multipoly = as_multipolygon_column(table.column(geom_index), kind)
     if args.geometry_only:
         attr_fields, attr_columns = [], []
@@ -729,6 +897,8 @@ def write_polygon_file(
             if leaf:
                 rows = ids
             else:
+                # Id-aware subsample: unique first, then rng.choice up to cap.
+                # Full geometry is written (no simplification in v1).
                 unique = np.unique(ids)
                 n = min(args.max_points, unique.size)
                 if n < unique.size:
@@ -758,6 +928,14 @@ def write_polygon_file(
     )
 
     return 0
+
+
+# --- CLI ---------------------------------------------------------------------
+#
+# --max-points caps features per tile (points or polygons; parents subsample
+# down to this). --max-zoom defaults by geometry kind; for points the Morton
+# depth is fixed at 24 so --max-zoom is ignored there. --geometry-only drops
+# attributes. --seed makes parent subsamples reproducible.
 
 
 def main(argv: list[str] | None = None) -> int:
